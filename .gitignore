@@ -1,0 +1,58 @@
+# Python
+.venv/
+env/
+venv/
+ENV/
+.Python
+__pycache__/
+.pytest_cache/
+*.py[cod]
+*.pyc
+*$py.class
+*.so
+
+# Environment secrets
+.env
+.env.*
+.env.local
+!.env.example
+
+# Node / Frontend
+node_modules/
+.npm/
+dist/
+build/
+.next/
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+qdrant_storage/
+qdrant_data/
+
+# User uploads and outputs
+uploads/
+outputs/
+
+# IDE & OS
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Logs & Testing
+*.log
+logs/
+cache/
+.cache/
+.ruff_cache/
+.mypy_cache/
+.hypothesis/
+.coverage.*
+coverage.xml
+*.egg-info/
+.coverage
+htmlcov/

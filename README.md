@@ -1,0 +1,111 @@
+# Folioryn
+
+Context-Aware Book Translation & Retrieval-Augmented Reading Assistant
+
+Folioryn is an AI-powered document intelligence platform designed to make long-form reading, translation, and knowledge retrieval more accessible, consistent, and interactive.
+
+The project explores how Large Language Models (LLMs), Retrieval-Augmented Generation (RAG), semantic search, and persistent contextual memory can work together to address challenges in translating and understanding long-form documents.
+
+Rather than treating each passage as an isolated input, Folioryn aims to preserve contextual information across chapters, maintain consistent terminology and character references, and provide evidence-grounded answers to questions about uploaded books.
+
+## Current implementation
+
+The current prototype is a FastAPI backend (version 0.2.0) for UTF-8 TXT upload,
+chapter-aware chunking, semantic retrieval, and book questions with source citations.
+Translation and persistent conversational memory are project goals, not implemented
+features. There is currently no frontend application.
+
+- Embeddings: `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`,
+  running locally on CPU with 384-dimensional vectors.
+- Vector storage: embedded Qdrant in `backend/qdrant_storage/`; no Docker required.
+- Answer generation: local Ollama by default, or Google Gemini with optional
+  fallback to Ollama. Answers without valid source citations are refused.
+- Uploads are limited to 2 MiB; indexing is limited to 50 chunks per book.
+
+## Project structure
+
+```text
+backend/
+  app/main.py             # FastAPI application and upload preview
+  app/routers/            # Retrieval and chat endpoints
+  app/services/           # Chunking, embeddings, Qdrant, and LLM integration
+  tests/                  # Automated tests and manual provider checks
+  .env.example            # Configuration template; no real credentials
+  requirements.txt
+datasets/samples/test_book.txt
+```
+
+## Setup and run
+
+Use Python 3.10 or newer with compatible PyTorch wheels. The project has been
+checked locally with Python 3.14; dependencies are minimum-version requirements,
+not a reproducible lockfile.
+
+From the repository root, on Windows PowerShell:
+
+```powershell
+python -m venv backend/.venv
+& backend/.venv/Scripts/python.exe -m pip install -r backend/requirements.txt
+Copy-Item backend/.env.example backend/.env
+Set-Location backend
+& .venv/Scripts/python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+On macOS/Linux, use `backend/.venv/bin/python` and `cp` for the corresponding
+commands. Open <http://127.0.0.1:8000/docs> for interactive API documentation or
+<http://127.0.0.1:8000/health> for the health check.
+
+The embedding model is downloaded from Hugging Face on first use and cached
+locally. For the default LLM provider, install and start Ollama and run
+`ollama pull qwen2.5:3b` before asking questions.
+
+To use Gemini, set `LLM_PROVIDER=gemini` and replace the `GEMINI_API_KEY`
+placeholder in `backend/.env` with your own key. `GEMINI_MODEL` defaults to
+`gemini-3.5-flash-lite`; availability depends on your account. Set
+`FALLBACK_TO_OLLAMA=false` to disable local fallback. Only the variables in
+`backend/.env.example` are currently read by the LLM configuration.
+
+## API workflow
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/health` | Application health |
+| POST | `/books/upload` | Validate TXT and return a preview; does not index |
+| POST | `/books/index` | Upload and index TXT; returns a `book_id` |
+| GET | `/books/search?q=...&book_id=...&limit=5` | Semantic retrieval |
+| POST | `/chat/ask` | Ask about an indexed book with citations |
+
+Use `datasets/samples/test_book.txt` with `/books/index`, then send the returned
+book ID to `/chat/ask`:
+
+```json
+{
+  "question": "Who discovered the mysterious letter?",
+  "book_id": "replace-with-returned-book-id",
+  "top_k": 5
+}
+```
+
+## Tests and dependency checks
+
+From `backend/`:
+
+```powershell
+& .venv/Scripts/python.exe -m pip check
+& .venv/Scripts/python.exe -m pytest tests -v
+```
+
+Embedding tests load the real local model and use in-memory Qdrant for indexing.
+Most LLM tests mock provider calls. `test_real_gemini_call_if_credentials_available`
+makes a real Gemini request when a key is configured; it skips without a key.
+To run without paid API calls, exclude that test with
+`-k "not real_gemini_call_if_credentials_available"`.
+The `manual_*_check.py` and `list_gemini_models.py` scripts require the respective
+provider and are not collected by pytest.
+
+## Local data and credentials
+
+Keep credentials only in the ignored `backend/.env`. Do not commit API keys,
+virtual environments, model caches, logs, uploaded documents, or Qdrant storage.
+The storage directory is created during indexing and remains local. This prototype
+has no authentication; the startup command binds it to localhost.
