@@ -109,3 +109,26 @@ Keep credentials only in the ignored `backend/.env`. Do not commit API keys,
 virtual environments, model caches, logs, uploaded documents, or Qdrant storage.
 The storage directory is created during indexing and remains local. This prototype
 has no authentication; the startup command binds it to localhost.
+
+## Database migration safety
+
+The initial Alembic revision creates `books` in a fresh PostgreSQL database or
+reconciles the inspected legacy schema. The legacy path locks the table and
+refuses to run if it contains rows or has unexpected columns. It does not drop
+tables or columns. Its downgrade deliberately refuses to discard data.
+
+Run migrations with a direct, non-pooled Neon URL supplied in process memory as
+`MIGRATION_DATABASE_URL`. Set `MIGRATION_EXPECTED_ENDPOINT` to the exact Neon
+endpoint ID of the intended branch; the migration refuses another endpoint or
+a pooled URL. The application `DATABASE_URL` is never a migration fallback.
+Review the branch ID and endpoint before setting either variable. First run the
+revision and the opt-in `tests/test_phase_a_neon.py` suite on an isolated Neon
+branch. The integration test uses unique book IDs, a test-owned R2 object, and
+temporary Qdrant storage. Do not point it at the primary branch.
+
+The Book model has client-side defaults for its UUID and `updated_at` update
+behavior. The migration does not add database defaults for those behaviors.
+It adds only the model's explicit server defaults: zero for counts, `uploaded`
+for status, and `now()` for creation and update timestamps. `init_db()` and the
+manual table-creation script remain for compatibility but are not migration
+tools and must not be run against an existing database.
