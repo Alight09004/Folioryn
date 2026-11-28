@@ -56,3 +56,9 @@ coverage.xml
 *.egg-info/
 .coverage
 htmlcov/
+.neon
+qdrant_storage/
+backend/data/
+
+*.db
+*.sqlite3

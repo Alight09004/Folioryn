@@ -1,0 +1,353 @@
+from typing import Literal
+from datetime import datetime
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.models import (Chapter, SourceUnit, ChapterSummary, TranslationRun, TranslationRevision,
+                        GlossaryEntry, GlossaryRevision, CharacterFact, CharacterFactRevision)
+from app.services.chapter_translation import materialize, require_book, translate_chapter
+
+router = APIRouter(prefix="/translation/books/{book_id}", tags=["Translation"])
+Approval = Literal["approved", "suggested"]
+FactKind = Literal["alias", "relationship", "attribute", "pronoun", "address"]
+
+
+class GlossaryWrite(BaseModel):
+    source_term: str = Field(min_length=1, max_length=255)
+    target_language: str = Field(min_length=2, max_length=80)
+    translation: str = Field(min_length=1, max_length=255)
+    locked: bool = False
+    approval: Approval = "suggested"
+    provenance: str = Field(min_length=1, max_length=255)
+
+
+class GlossaryCorrection(BaseModel):
+    translation: str = Field(min_length=1, max_length=255)
+    locked: bool
+    approval: Approval
+    provenance: str = Field(min_length=1, max_length=255)
+
+
+class CharacterWrite(BaseModel):
+    character_name: str = Field(min_length=1, max_length=255)
+    fact_kind: FactKind
+    fact_key: str = Field(min_length=1, max_length=255)
+    fact_value: str = Field(min_length=1, max_length=500)
+    valid_from: int = Field(default=1, ge=1)
+    valid_until: int | None = Field(default=None, ge=1)
+    approval: Approval = "suggested"
+    provenance: str = Field(min_length=1, max_length=255)
+
+
+class CharacterCorrection(BaseModel):
+    fact_value: str = Field(min_length=1, max_length=500)
+    valid_until: int | None = Field(default=None, ge=1)
+    approval: Approval
+    provenance: str = Field(min_length=1, max_length=255)
+
+
+class TranslateRequest(BaseModel):
+    target_language: str = Field(min_length=2, max_length=80)
+    max_units: int = Field(default=5, ge=1, le=20)
+
+
+class TranslationCorrection(BaseModel):
+    target_language: str = Field(min_length=2, max_length=80)
+    translated_text: str = Field(min_length=1)
+
+
+class SummaryWrite(BaseModel):
+    target_language: str = Field(min_length=2, max_length=80)
+    summary: str = Field(min_length=1, max_length=1000)
+    approval: Approval = "suggested"
+    provenance: str = Field(min_length=1, max_length=255)
+
+
+class ChapterProgress(BaseModel):
+    target_language: str
+    status: str
+
+
+class ChapterOut(BaseModel):
+    id: str
+    ordinal: int
+    title: str
+    source_start: int
+    source_end: int
+    unit_count: int
+    translations: list[ChapterProgress]
+
+
+class SummaryOut(SummaryWrite):
+    id: str
+    chapter_id: str | None = None
+    version: int
+
+
+class GlossaryOut(GlossaryWrite):
+    id: str
+    version: int
+
+
+class GlossaryHistory(BaseModel):
+    version: int
+    translation: str
+    locked: bool
+    approval: Approval
+    provenance: str
+
+
+class CharacterOut(CharacterWrite):
+    id: str
+    version: int
+
+
+class CharacterHistory(BaseModel):
+    version: int
+    fact_value: str
+    valid_until: int | None
+    approval: Approval
+    provenance: str
+
+
+class TranslationProgress(BaseModel):
+    run_id: str
+    chapter_id: str
+    status: str
+    completed_units: int
+    total_units: int
+    provider: str
+    model: str
+
+
+class TranslationOut(BaseModel):
+    unit_id: str
+    unit_ordinal: int
+    source_start: int
+    source_end: int
+    source_hash: str
+    revision: int
+    translated_text: str
+    memory_snapshot: str
+    provider: str
+    model: str
+    status: str
+    created_at: datetime
+
+
+class CorrectionOut(BaseModel):
+    id: str
+    unit_id: str
+    revision: int
+    translated_text: str
+    provider: str
+
+
+def _commit(db):
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "Conflicting translation record") from exc
+
+
+def _glossary(item):
+    return {k: getattr(item, k) for k in ("id", "source_term", "target_language", "translation",
+            "locked", "approval", "provenance", "version")}
+
+
+def _fact(item):
+    return {k: getattr(item, k) for k in ("id", "character_name", "fact_kind", "fact_key", "fact_value",
+            "valid_from", "valid_until", "approval", "provenance", "version")}
+
+
+@router.get("/chapters", response_model=list[ChapterOut])
+def chapters(book_id: str, db: Session = Depends(get_db)):
+    chapters = materialize(db, book_id)
+    result = []
+    for chapter in chapters:
+        total = db.scalar(select(func.count(SourceUnit.id)).where(SourceUnit.chapter_id == chapter.id))
+        runs = db.scalars(select(TranslationRun).where(TranslationRun.chapter_id == chapter.id)).all()
+        result.append({"id": chapter.id, "ordinal": chapter.ordinal, "title": chapter.title,
+                       "source_start": chapter.source_start, "source_end": chapter.source_end,
+                       "unit_count": total,
+                       "translations": [{"target_language": r.target_language, "status": r.status}
+                                        for r in runs]})
+    return result
+
+
+@router.put("/chapters/{chapter_id}/summary", response_model=SummaryOut)
+def upsert_summary(book_id: str, chapter_id: str, body: SummaryWrite, db: Session = Depends(get_db)):
+    require_book(db, book_id)
+    chapter = db.get(Chapter, chapter_id)
+    if chapter is None or chapter.book_id != book_id:
+        raise HTTPException(404, "Chapter not found")
+    item = db.scalar(select(ChapterSummary).where(ChapterSummary.chapter_id == chapter_id,
+                    ChapterSummary.target_language == body.target_language))
+    if item is None:
+        item = ChapterSummary(chapter_id=chapter_id, **body.model_dump())
+        db.add(item)
+    else:
+        item.version += 1
+        for key, value in body.model_dump().items():
+            setattr(item, key, value)
+    _commit(db)
+    return {"id": item.id, "chapter_id": chapter_id, "target_language": item.target_language,
+            "summary": item.summary, "approval": item.approval, "provenance": item.provenance,
+            "version": item.version}
+
+
+@router.get("/chapters/{chapter_id}/summary", response_model=list[SummaryOut])
+def chapter_summaries(book_id: str, chapter_id: str, db: Session = Depends(get_db)):
+    require_book(db, book_id)
+    chapter = db.get(Chapter, chapter_id)
+    if chapter is None or chapter.book_id != book_id:
+        raise HTTPException(404, "Chapter not found")
+    return [{"id": x.id, "target_language": x.target_language, "summary": x.summary,
+             "approval": x.approval, "provenance": x.provenance, "version": x.version} for x in db.scalars(
+                 select(ChapterSummary).where(ChapterSummary.chapter_id == chapter_id)).all()]
+
+
+@router.post("/glossary", status_code=201, response_model=GlossaryOut)
+def create_glossary(book_id: str, body: GlossaryWrite, db: Session = Depends(get_db)):
+    require_book(db, book_id)
+    item = GlossaryEntry(book_id=book_id, **body.model_dump())
+    db.add(item)
+    db.flush()
+    db.add(GlossaryRevision(entry_id=item.id, version=1, translation=item.translation,
+                            locked=item.locked, approval=item.approval, provenance=item.provenance))
+    _commit(db)
+    return _glossary(item)
+
+
+@router.get("/glossary", response_model=list[GlossaryOut])
+def list_glossary(book_id: str, db: Session = Depends(get_db)):
+    require_book(db, book_id)
+    return [_glossary(x) for x in db.scalars(select(GlossaryEntry).where(GlossaryEntry.book_id == book_id)).all()]
+
+
+@router.put("/glossary/{entry_id}", response_model=GlossaryOut)
+def correct_glossary(book_id: str, entry_id: str, body: GlossaryCorrection, db: Session = Depends(get_db)):
+    require_book(db, book_id)
+    item = db.get(GlossaryEntry, entry_id)
+    if item is None or item.book_id != book_id:
+        raise HTTPException(404, "Glossary entry not found")
+    item.version += 1
+    for key, value in body.model_dump().items():
+        setattr(item, key, value)
+    db.add(GlossaryRevision(entry_id=item.id, version=item.version, translation=item.translation,
+                            locked=item.locked, approval=item.approval, provenance=item.provenance))
+    _commit(db)
+    return _glossary(item)
+
+
+@router.get("/glossary/{entry_id}/revisions", response_model=list[GlossaryHistory])
+def glossary_revisions(book_id: str, entry_id: str, db: Session = Depends(get_db)):
+    require_book(db, book_id)
+    item = db.get(GlossaryEntry, entry_id)
+    if item is None or item.book_id != book_id:
+        raise HTTPException(404, "Glossary entry not found")
+    return [{"version": r.version, "translation": r.translation, "locked": r.locked,
+             "approval": r.approval, "provenance": r.provenance} for r in db.scalars(
+                 select(GlossaryRevision).where(GlossaryRevision.entry_id == entry_id).order_by(GlossaryRevision.version)).all()]
+
+
+@router.post("/characters", status_code=201, response_model=CharacterOut)
+def create_character(book_id: str, body: CharacterWrite, db: Session = Depends(get_db)):
+    require_book(db, book_id)
+    if body.valid_until is not None and body.valid_until < body.valid_from:
+        raise HTTPException(422, "valid_until precedes valid_from")
+    item = CharacterFact(book_id=book_id, **body.model_dump())
+    db.add(item)
+    db.flush()
+    db.add(CharacterFactRevision(fact_id=item.id, version=1, fact_value=item.fact_value,
+                                 valid_until=item.valid_until, approval=item.approval, provenance=item.provenance))
+    _commit(db)
+    return _fact(item)
+
+
+@router.get("/characters", response_model=list[CharacterOut])
+def list_characters(book_id: str, db: Session = Depends(get_db)):
+    require_book(db, book_id)
+    return [_fact(x) for x in db.scalars(select(CharacterFact).where(CharacterFact.book_id == book_id)).all()]
+
+
+@router.put("/characters/{fact_id}", response_model=CharacterOut)
+def correct_character(book_id: str, fact_id: str, body: CharacterCorrection, db: Session = Depends(get_db)):
+    require_book(db, book_id)
+    item = db.get(CharacterFact, fact_id)
+    if item is None or item.book_id != book_id:
+        raise HTTPException(404, "Character fact not found")
+    if body.valid_until is not None and body.valid_until < item.valid_from:
+        raise HTTPException(422, "valid_until precedes valid_from")
+    item.version += 1
+    for key, value in body.model_dump().items():
+        setattr(item, key, value)
+    db.add(CharacterFactRevision(fact_id=item.id, version=item.version, fact_value=item.fact_value,
+                                 valid_until=item.valid_until, approval=item.approval, provenance=item.provenance))
+    _commit(db)
+    return _fact(item)
+
+
+@router.get("/characters/{fact_id}/revisions", response_model=list[CharacterHistory])
+def character_revisions(book_id: str, fact_id: str, db: Session = Depends(get_db)):
+    require_book(db, book_id)
+    item = db.get(CharacterFact, fact_id)
+    if item is None or item.book_id != book_id:
+        raise HTTPException(404, "Character fact not found")
+    return [{"version": r.version, "fact_value": r.fact_value, "valid_until": r.valid_until,
+             "approval": r.approval, "provenance": r.provenance} for r in db.scalars(
+                 select(CharacterFactRevision).where(CharacterFactRevision.fact_id == fact_id).order_by(CharacterFactRevision.version)).all()]
+
+
+@router.post("/chapters/{chapter_id}/translate", response_model=TranslationProgress)
+def translate(book_id: str, chapter_id: str, body: TranslateRequest, db: Session = Depends(get_db)):
+    return translate_chapter(db, book_id, chapter_id, body.target_language, body.max_units)
+
+
+@router.get("/chapters/{chapter_id}/translations", response_model=list[TranslationOut])
+def translations(book_id: str, chapter_id: str, target_language: str = Query(min_length=2), db: Session = Depends(get_db)):
+    require_book(db, book_id)
+    chapter = db.get(Chapter, chapter_id)
+    if chapter is None or chapter.book_id != book_id:
+        raise HTTPException(404, "Chapter not found")
+    rows = db.execute(select(TranslationRevision, SourceUnit).join(SourceUnit).where(
+        SourceUnit.chapter_id == chapter_id, TranslationRevision.target_language == target_language
+    ).order_by(SourceUnit.ordinal, TranslationRevision.revision)).all()
+    return [{"unit_id": u.id, "unit_ordinal": u.ordinal, "source_start": u.source_start,
+             "source_end": u.source_end, "source_hash": r.source_hash,
+             "revision": r.revision, "translated_text": r.translated_text,
+             "memory_snapshot": r.memory_snapshot, "provider": r.provider,
+             "model": r.model, "status": r.status, "created_at": r.created_at} for r, u in rows]
+
+
+@router.post("/chapters/{chapter_id}/units/{unit_id}/corrections", status_code=201, response_model=CorrectionOut)
+def correct_translation(book_id: str, chapter_id: str, unit_id: str, body: TranslationCorrection,
+                        db: Session = Depends(get_db)):
+    require_book(db, book_id)
+    chapter = db.get(Chapter, chapter_id)
+    unit = db.get(SourceUnit, unit_id)
+    if chapter is None or chapter.book_id != book_id or unit is None or unit.chapter_id != chapter_id:
+        raise HTTPException(404, "Translation unit not found")
+    run = db.scalar(select(TranslationRun).where(TranslationRun.chapter_id == chapter_id,
+                    TranslationRun.target_language == body.target_language))
+    previous = db.scalar(select(TranslationRevision).where(TranslationRevision.unit_id == unit_id,
+                    TranslationRevision.target_language == body.target_language
+                    ).order_by(TranslationRevision.revision.desc()))
+    if run is None or previous is None:
+        raise HTTPException(409, "Translate this unit before correcting it")
+    revision = TranslationRevision(unit_id=unit_id, run_id=run.id, target_language=body.target_language,
+                                   revision=previous.revision + 1, translated_text=body.translated_text.strip(),
+                                   source_hash=unit.source_hash, memory_snapshot=previous.memory_snapshot,
+                                   provider="human", model="manual", status="complete")
+    if not revision.translated_text:
+        raise HTTPException(422, "Translation cannot be blank")
+    db.add(revision)
+    _commit(db)
+    return {"id": revision.id, "unit_id": unit_id, "revision": revision.revision,
+            "translated_text": revision.translated_text, "provider": "human"}

@@ -191,6 +191,8 @@ def test_ask_book_fallback_to_ollama_when_gemini_fails(monkeypatch):
 
 def test_real_gemini_call_if_credentials_available():
     """Verify one real Gemini API call if credentials and network are available."""
+    if os.getenv("RUN_LIVE_GEMINI_TESTS") != "1":
+        pytest.skip("Live Gemini calls require RUN_LIVE_GEMINI_TESTS=1")
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         pytest.skip("GEMINI_API_KEY not configured in environment")

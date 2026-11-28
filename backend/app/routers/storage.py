@@ -1,0 +1,261 @@
+
+import uuid
+import logging
+from pathlib import Path
+
+from fastapi import (
+    APIRouter,
+    UploadFile,
+    File,
+    HTTPException,
+    Depends,
+    Query,
+)
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.models.book import Book
+from app.services.storage import upload_file
+from app.services.retrieval import index_book
+from app.services.book_processing import commit_changes, mark_book_failed
+
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(
+    prefix="/storage",
+    tags=["Storage & Book Management"],
+)
+
+
+# Upload configuration
+MAX_FILE_SIZE = 5 * 1024 * 1024
+
+ALLOWED_TYPES = {
+    ".txt": "text/plain; charset=utf-8",
+}
+
+
+# Upload and index a book
+@router.post("/upload", status_code=201)
+def upload_book_to_storage(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    try:
+        filename = Path(
+            (file.filename or "").replace("\\", "/")
+        ).name
+
+        if not filename or filename in (".", "..") or any(ord(c) < 32 for c in filename):
+            raise HTTPException(status_code=400, detail="Invalid filename")
+
+        suffix = Path(filename).suffix.lower()
+
+        # Validate file extension
+        if suffix not in ALLOWED_TYPES:
+            raise HTTPException(
+                status_code=400,
+                detail="Only TXT files are supported",
+            )
+
+        if len(filename) > 255:
+            raise HTTPException(
+                status_code=400,
+                detail="Filename is too long",
+            )
+
+        # Read with a size limit
+        raw_bytes = file.file.read(MAX_FILE_SIZE + 1)
+
+        if len(raw_bytes) > MAX_FILE_SIZE:
+            raise HTTPException(
+                status_code=413,
+                detail="File exceeds 5 MB limit",
+            )
+
+        if not raw_bytes:
+            raise HTTPException(
+                status_code=400,
+                detail="File is empty",
+            )
+
+        # Validate text encoding
+        try:
+            text = raw_bytes.decode("utf-8-sig")
+
+        except UnicodeDecodeError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail="TXT files must use UTF-8 encoding",
+            ) from exc
+
+        if not text.strip():
+            raise HTTPException(
+                status_code=400,
+                detail="File content is empty",
+            )
+
+        # Generate a canonical book ID
+        book_id = str(uuid.uuid4())
+
+        storage_key = (
+            f"books/{book_id}/original{suffix}"
+        )
+
+        # Step 1: Create metadata in Neon
+        book = Book(
+            id=book_id,
+            filename=filename,
+            title=Path(filename).stem,
+            storage_key=storage_key,
+            size_bytes=len(raw_bytes),
+            character_count=len(text),
+            chunk_count=0,
+            chapter_count=0,
+            status="processing",
+        )
+
+        db.add(book)
+        commit_changes(db)
+
+        # Step 2: Upload original file to R2
+        try:
+            upload_file(
+                file_bytes=raw_bytes,
+                key=storage_key,
+                content_type=ALLOWED_TYPES[suffix],
+            )
+
+        except HTTPException:
+            mark_book_failed(db, book_id)
+            raise
+
+        except Exception as exc:
+            mark_book_failed(db, book_id)
+
+            logger.error(
+                "R2 upload failed for book %s: %s",
+                book_id,
+                type(exc).__name__,
+            )
+
+            raise HTTPException(
+                status_code=502,
+                detail="Failed to upload book",
+            ) from exc
+
+        # Step 3: Update processing status
+        book.status = "indexing"
+        try:
+            commit_changes(db)
+        except HTTPException:
+            mark_book_failed(db, book_id)
+            raise
+
+        # Step 4: Index book into Qdrant
+        try:
+            indexing_info = index_book(
+                book_id=book_id,
+                filename=filename,
+                text=text,
+            )
+
+            # Verify consistent book identity
+            if indexing_info["book_id"] != book_id:
+                raise RuntimeError(
+                    "Book ID mismatch during indexing"
+                )
+
+            chunk_count = indexing_info["chunks_indexed"]
+            chapter_count = indexing_info["chapters"]
+
+            if (
+                not isinstance(chunk_count, int)
+                or chunk_count <= 0
+                or not isinstance(chapter_count, int)
+                or chapter_count < 0
+            ):
+                raise RuntimeError(
+                    "Invalid indexing result"
+                )
+
+        except Exception as exc:
+            mark_book_failed(db, book_id)
+
+            logger.error(
+                "Indexing failed for book %s: %s",
+                book_id,
+                type(exc).__name__,
+            )
+
+            raise HTTPException(
+                status_code=502,
+                detail="Failed to index book",
+            ) from exc
+
+        # Step 5: Save final indexing metadata
+        book.chunk_count = chunk_count
+        book.chapter_count = chapter_count
+        book.status = "ready"
+
+        try:
+            commit_changes(db)
+        except HTTPException:
+            # The commit outcome may be uncertain. Keep the R2 object and
+            # vectors for reconciliation; try to make the record non-ready.
+            mark_book_failed(db, book_id)
+            raise
+
+        # Preserve existing API response structure
+        return {
+            "book": book.to_dict(),
+            "indexing": indexing_info,
+            "message": (
+                "Book uploaded to R2 and "
+                "indexed successfully"
+            ),
+        }
+
+    finally:
+        file.file.close()
+
+
+# List books with pagination
+@router.get("/books")
+def list_books(
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=20, ge=1, le=100),
+    db: Session = Depends(get_db),
+):
+    statement = (
+        select(Book)
+        .order_by(
+            Book.created_at.desc(),
+            Book.id.desc(),
+        )
+        .offset(offset)
+        .limit(limit)
+    )
+
+    books = db.scalars(statement).all()
+
+    return [book.to_dict() for book in books]
+
+
+# Retrieve book metadata
+@router.get("/books/{book_id}")
+def get_book_details(
+    book_id: str,
+    db: Session = Depends(get_db),
+):
+    book = db.get(Book, book_id)
+
+    if book is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Book not found",
+        )
+
+    return book.to_dict()

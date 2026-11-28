@@ -1,10 +1,14 @@
 import uuid
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from fastapi import HTTPException
 from qdrant_client import QdrantClient, models
+# The public embedding model needs no Hugging Face credential. Avoid Xet's
+# short-lived token refresh path; an explicit deployment setting can override.
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 from sentence_transformers import SentenceTransformer
 
 from app.services.chunking import chunk_text
@@ -66,7 +70,7 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
     return embeddings.tolist()
 
 
-def index_book(filename: str, text: str) -> dict:
+def index_book(filename: str, text: str, book_id: str | None = None) -> dict:
     chunks = chunk_text(text)
 
     if not chunks:
@@ -79,7 +83,8 @@ def index_book(filename: str, text: str) -> dict:
             "Day 2 demo supports up to 50 chunks per book",
         )
 
-    book_id = str(uuid.uuid4())
+    # Legacy /books/index callers may omit the ID; managed uploads supply it.
+    book_id = book_id or str(uuid.uuid4())
 
     vectors = embed_texts([chunk.text for chunk in chunks])
 

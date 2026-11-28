@@ -2,16 +2,21 @@ from pathlib import Path
 from dotenv import load_dotenv
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from app.routers.chat import router as chat_router
+from app.routers.retrieval import router as retrieval_router
+from app.routers.storage import router as storage_router
+from app.routers.translation import router as translation_router
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
-from app.routers.retrieval import router as retrieval_router
 app = FastAPI(
     title="Folioryn",
     version="0.2.0"
 )
+
 app.include_router(retrieval_router)
 app.include_router(chat_router)
+app.include_router(storage_router)
+app.include_router(translation_router)
 
 MAX_FILE_SIZE = 2 * 1024 * 1024
 
