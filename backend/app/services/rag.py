@@ -131,27 +131,25 @@ def generate_answer_gemini(question: str, context: str, model: str | None = None
 
     except APIError as exc:
         code = getattr(exc, "code", None)
-        message = getattr(exc, "message", str(exc))
-
         if code == 404:
             raise HTTPException(
                 status_code=404,
-                detail=f"Gemini model '{target_model}' not found or deprecated: {message}",
+                detail="Gemini model not found or deprecated",
             ) from exc
         elif code == 429:
             raise HTTPException(
                 status_code=429,
-                detail=f"Gemini quota or rate limit exceeded: {message}",
+                detail="Gemini quota or rate limit exceeded",
             ) from exc
         elif code in (503, 504):
             raise HTTPException(
                 status_code=503,
-                detail=f"Gemini service is temporarily unavailable / experiencing high demand: {message}",
+                detail="Gemini service is temporarily unavailable / experiencing high demand",
             ) from exc
         else:
             raise HTTPException(
                 status_code=502,
-                detail=f"Gemini upstream API error ({code}): {message}",
+                detail="Gemini upstream API error",
             ) from exc
 
     except ValidationError as exc:
@@ -165,7 +163,7 @@ def generate_answer_gemini(question: str, context: str, model: str | None = None
             raise
         raise HTTPException(
             status_code=503,
-            detail=f"Gemini service error: {exc}",
+            detail="Gemini service error",
         ) from exc
 
 

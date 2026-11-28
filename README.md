@@ -20,7 +20,8 @@ features. There is currently no frontend application.
 - Vector storage: embedded Qdrant in `backend/qdrant_storage/`; no Docker required.
 - Answer generation: local Ollama by default, or Google Gemini with optional
   fallback to Ollama. Answers without valid source citations are refused.
-- Uploads are limited to 2 MiB; indexing is limited to 50 chunks per book.
+- `/storage/upload` accepts UTF-8 TXT up to 5 MiB, stores the original in R2,
+  and indexes at most 50 chunks. The older `/books/index` route keeps its 2 MiB limit.
 
 ## Project structure
 
@@ -72,6 +73,9 @@ placeholder in `backend/.env` with your own key. `GEMINI_MODEL` defaults to
 | GET | `/health` | Application health |
 | POST | `/books/upload` | Validate TXT and return a preview; does not index |
 | POST | `/books/index` | Upload and index TXT; returns a `book_id` |
+| POST | `/storage/upload` | Store TXT in R2, create PostgreSQL metadata, and index it |
+| GET | `/storage/books` | List book metadata (`offset` and `limit`, maximum 100) |
+| GET | `/storage/books/{book_id}` | Get book metadata |
 | GET | `/books/search?q=...&book_id=...&limit=5` | Semantic retrieval |
 | POST | `/chat/ask` | Ask about an indexed book with citations |
 
@@ -108,7 +112,13 @@ provider and are not collected by pytest.
 Keep credentials only in the ignored `backend/.env`. Do not commit API keys,
 virtual environments, model caches, logs, uploaded documents, or Qdrant storage.
 The storage directory is created during indexing and remains local. This prototype
-has no authentication; the startup command binds it to localhost.
+has no authentication or book ownership; the startup command binds it to localhost.
+It is not ready for public multi-user deployment. The storage API needs a configured
+PostgreSQL `books` table and R2 credentials. Alembic owns schema migration; its
+initial revision must be validated and applied before deployment. The API does not
+create or alter database tables on startup. Uploads run in FastAPI's thread pool and
+complete in the request; a durable background worker and reconciliation process are
+needed before using this for larger or production workloads.
 
 ## Database migration safety
 
