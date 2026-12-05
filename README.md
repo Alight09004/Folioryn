@@ -101,9 +101,8 @@ From `backend/`:
 
 Embedding tests load the real local model and use in-memory Qdrant for indexing.
 Most LLM tests mock provider calls. `test_real_gemini_call_if_credentials_available`
-makes a real Gemini request when a key is configured; it skips without a key.
-To run without paid API calls, exclude that test with
-`-k "not real_gemini_call_if_credentials_available"`.
+requires both a key and the explicit `RUN_LIVE_GEMINI_TESTS=1` opt-in.
+The default suite never calls Gemini.
 The `manual_*_check.py` and `list_gemini_models.py` scripts require the respective
 provider and are not collected by pytest.
 
@@ -118,7 +117,7 @@ PostgreSQL `books` table and R2 credentials. Alembic owns schema migration; its
 initial revision must be validated and applied before deployment. The API does not
 create or alter database tables on startup. Uploads run in FastAPI's thread pool and
 complete in the request; a durable background worker and reconciliation process are
-needed before using this for larger or production workloads.
+now available for private translation jobs. Upload/indexing remains synchronous.
 
 ## Database migration safety
 
@@ -142,3 +141,54 @@ It adds only the model's explicit server defaults: zero for counts, `uploaded`
 for status, and `now()` for creation and update timestamps. `init_db()` and the
 manual table-creation script remain for compatibility but are not migration
 tools and must not be run against an existing database.
+
+## Phase C translation jobs (private development)
+
+The additive `0004_translation_jobs` and `0005_refresh_attempt_scope` migrations
+add book jobs, lease and attempt records, revision fingerprints, stale signals,
+and cited recap proposals. Apply them only after `0002` and `0003`. Migrations
+must be reviewed on an isolated Neon branch before a separate Primary promotion.
+The worker refuses to start if the job table is absent.
+
+Set `DATABASE_URL` to an **isolated** migrated branch in each process environment.
+From `backend/`, start the API and worker in separate PowerShell terminals:
+
+```powershell
+$env:PHASE_C_PRIVATE_ENABLED = '1'
+& .venv/Scripts/python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+```powershell
+$env:PHASE_C_PRIVATE_ENABLED = '1'
+& .venv/Scripts/python.exe -m app.worker --poll-seconds 2
+```
+
+The new job API is disabled without the private flag. The flag and loopback
+binding are not authentication; do not expose these routes to public clients.
+Create a job with `POST /translation/books/{book_id}/jobs` and an
+`Idempotency-Key` header. Read progress at `GET /translation/jobs/{job_id}`;
+pause, resume, retry, and cancel use the corresponding POST paths. Completed
+passages are available at the paginated `/translation/jobs/{job_id}/translations`
+route, and cited recap/memory proposals at `/translation/jobs/{job_id}/proposals`.
+`GET /translation/books/{book_id}/chapters` is read-only; `POST
+/translation/books/{book_id}/chapters/materialize` persists chapter IDs.
+The synchronous Phase B translate POST is available only while Phase C is off.
+
+The worker reserves request, token, and estimated cost budget before each
+provider call, including recap calls. It batches adjacent units with identical
+context, validates ordered source IDs, and shrinks invalid batches to single
+units. `max_batch_units` (1–8) trades fewer requests against failure isolation.
+Missing provider usage retains the conservative reservation. Gemini jobs
+require a server-configured blended cost rate; review the selected model's
+current billing before setting it. A pause or cancel during an in-flight call
+discards the response at the boundary, but the provider may still bill.
+Fencing prevents an expired worker from accepting results; a crash before
+commit can still require another external call.
+
+Generated recaps are cited working context, never approved memory. Character
+and glossary proposals require review. Approved facts use `known_from_chapter`
+to prevent later discoveries from informing earlier chapters. Memory changes
+produce stale signals without overwriting human corrections. The fixture in
+`backend/tests/fixtures/phase_c_literary.txt` and its expectation JSON exercise
+state, citation IDs, temporal context, and spoiler boundaries. These automated
+checks do not establish literary adequacy; human review remains necessary.
