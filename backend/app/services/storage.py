@@ -152,6 +152,70 @@ def download_file(key: str) -> bytes:
         ) from exc
 
 
+def upload_stream(stream, key: str, content_type: str, sha256: str) -> None:
+    """Upload a seekable bounded spool without materializing it in memory."""
+    validate_r2_config()
+    stream.seek(0)
+    try:
+        get_r2_client().upload_fileobj(stream, R2_BUCKET, key,
+            ExtraArgs={"ContentType": content_type, "Metadata": {"sha256": sha256}})
+    except (ClientError, BotoCoreError, OSError) as exc:
+        logger.error("R2 stream upload failed: %s", type(exc).__name__)
+        raise HTTPException(502, "Failed to upload source file") from exc
+
+
+def download_to_file(key: str, stream, max_bytes: int = 25 * 1024 * 1024) -> None:
+    validate_r2_config()
+    try:
+        response = get_r2_client().get_object(Bucket=R2_BUCKET, Key=key)
+        if response.get("ContentLength", 0) > max_bytes:
+            with closing(response["Body"]):
+                raise HTTPException(413, "Stored source exceeds configured limit")
+        size = 0
+        with closing(response["Body"]) as body:
+            while chunk := body.read(1024 * 1024):
+                size += len(chunk)
+                if size > max_bytes:
+                    raise HTTPException(413, "Stored source exceeds configured limit")
+                stream.write(chunk)
+        stream.seek(0)
+    except (ClientError, BotoCoreError, OSError) as exc:
+        logger.error("R2 stream download failed: %s", type(exc).__name__)
+        raise HTTPException(502, "Failed to read source file") from exc
+
+
+def download_limited(key: str, max_bytes: int) -> bytes:
+    from io import BytesIO
+    stream = BytesIO()
+    download_to_file(key, stream, max_bytes=max_bytes)
+    return stream.getvalue()
+
+
+def download_range(key: str, start: int, end: int) -> bytes:
+    if start < 0 or end <= start:
+        raise ValueError("Invalid source range")
+    try:
+        response = get_r2_client().get_object(Bucket=R2_BUCKET, Key=key,
+                                             Range=f"bytes={start}-{end - 1}")
+        with closing(response["Body"]) as body:
+            content = body.read(end - start + 1)
+        if len(content) != end - start:
+            raise HTTPException(502, "Source range is incomplete")
+        return content
+    except (ClientError, BotoCoreError) as exc:
+        logger.error("R2 range read failed: %s", type(exc).__name__)
+        raise HTTPException(502, "Failed to read source range") from exc
+
+
+def object_sha256(key: str) -> str | None:
+    try:
+        response = get_r2_client().head_object(Bucket=R2_BUCKET, Key=key)
+        return response.get("Metadata", {}).get("sha256")
+    except (ClientError, BotoCoreError) as exc:
+        logger.error("R2 head failed: %s", type(exc).__name__)
+        raise HTTPException(502, "Failed to verify source object") from exc
+
+
 # Delete a file from R2
 def delete_file(key: str) -> bool:
 

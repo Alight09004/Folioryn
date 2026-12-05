@@ -66,6 +66,13 @@ class Book(Base):
         unique=True,
         nullable=True,
     )
+    source_format: Mapped[str | None] = mapped_column(String(12), nullable=True)
+    original_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    normalized_storage_key: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    normalized_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    canonical_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    source_language: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    extraction_status: Mapped[str | None] = mapped_column(String(30), nullable=True)
 
     size_bytes: Mapped[int | None] = mapped_column(
         BigInteger,
@@ -124,6 +131,12 @@ class Book(Base):
             "title": self.title,
             "author": self.author,
             "storage_key": self.storage_key,
+            "source_format": self.source_format,
+            "original_sha256": self.original_sha256,
+            "normalized_sha256": self.normalized_sha256,
+            "canonical_version": self.canonical_version,
+            "source_language": self.source_language,
+            "extraction_status": self.extraction_status,
             "size_bytes": self.size_bytes,
             "character_count": self.character_count,
             "chunk_count": self.chunk_count,

@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.models import (Book, Chapter, SourceUnit, TranslationAttempt, TranslationJob,
                         TranslationProposal, TranslationRevision, TranslationRun, TranslationStaleUnit)
 from app.services.chapter_translation import MAX_CONTEXT_CHARS, digest, memory_for, source_text
+from app.services.source_access import chapter_text
 from app.services.translation import generate_recap, translate_units
 
 LEASE_SECONDS = 90
@@ -228,8 +229,8 @@ def fingerprint(job: TranslationJob, unit: SourceUnit, snapshot: dict) -> str:
 
 
 def _plan_unit(db: Session, job: TranslationJob, chapter: Chapter, unit: SourceUnit,
-               text: str, refresh: bool = False):
-    source = text[unit.source_start:unit.source_end]
+               text: str, refresh: bool = False, base: int = 0):
+    source = text[unit.source_start - base:unit.source_end - base]
     if digest(source) != unit.source_hash:
         raise SourceChangedError()
     lines, snapshot, locked = memory_for(db, job.book_id, chapter.ordinal, source,
@@ -439,8 +440,36 @@ def process_claim(factory: sessionmaker, job_id: str, token: str) -> None:
         chapters = db.scalars(select(Chapter).where(Chapter.book_id == job.book_id).order_by(Chapter.ordinal)).all()
         db.commit()
     try:
-        source = load_job_source(book, job.source_hash)
+        source = None if book.normalized_storage_key else load_job_source(book, job.source_hash)
         for chapter in chapters:
+            if source is None:
+                with factory() as db:
+                    run = db.scalar(select(TranslationRun).where(
+                        TranslationRun.chapter_id == chapter.id,
+                        TranslationRun.target_language == job.target_language))
+                    if run and run.status == "complete":
+                        total = db.scalar(select(func.count(SourceUnit.id)).where(
+                            SourceUnit.chapter_id == chapter.id)) or 0
+                        done = db.scalar(select(func.count(func.distinct(TranslationRevision.unit_id)))
+                            .join(SourceUnit).where(SourceUnit.chapter_id == chapter.id,
+                                TranslationRevision.target_language == job.target_language,
+                                TranslationRevision.status == "complete")) or 0
+                        stale = db.scalar(select(func.count(TranslationStaleUnit.id))
+                            .join(SourceUnit).where(SourceUnit.chapter_id == chapter.id,
+                                TranslationStaleUnit.job_id == job_id,
+                                TranslationStaleUnit.resolved_at.is_(None))) or 0
+                        proposal = db.scalar(select(TranslationProposal).where(
+                            TranslationProposal.job_id == job_id,
+                            TranslationProposal.chapter_id == chapter.id,
+                            TranslationProposal.kind == "summary",
+                            TranslationProposal.status == "suggested")
+                            .order_by(TranslationProposal.sequence.desc()))
+                        if total and done == total and not stale and proposal and (
+                            json.loads(proposal.payload).get("covered_count") == total):
+                            db.rollback()
+                            continue
+                    db.rollback()
+            chapter_source = chapter_text(book, chapter) if source is None else source
             with factory() as db:
                 job = owns(db, job_id, token)
                 if job is None:
@@ -457,7 +486,8 @@ def process_claim(factory: sessionmaker, job_id: str, token: str) -> None:
                 completed = 0
                 for unit in units:
                     stale = _stale(db, job.id, unit.id)
-                    item = _plan_unit(db, job, chapter, unit, source, bool(stale))
+                    item = _plan_unit(db, job, chapter, unit, chapter_source, bool(stale),
+                                      chapter.source_start if source is None else 0)
                     latest = _latest(db, unit.id, job.target_language)
                     valid = latest and not stale and (latest.provider == "human" or
                             latest.input_fingerprint is None or latest.input_fingerprint == item[4] or

@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.models import (Book, Chapter, SourceUnit, ChapterSummary, TranslationRun, TranslationRevision, TranslationProposal,
                         GlossaryEntry, GlossaryRevision, CharacterFact, CharacterFactRevision)
+from app.services.source_access import full_text, chapter_text
 from app.services.storage import download_file
 from app.services.translation import translate_text
 
@@ -75,6 +76,8 @@ def require_book(db: Session, book_id: str) -> Book:
 
 
 def source_text(book: Book) -> str:
+    if book.normalized_storage_key:
+        return full_text(book)
     try:
         return download_file(book.storage_key).decode("utf-8-sig")
     except UnicodeDecodeError as exc:
@@ -83,6 +86,11 @@ def source_text(book: Book) -> str:
 
 def materialize(db: Session, book_id: str) -> list[Chapter]:
     book = require_book(db, book_id)
+    if book.normalized_storage_key:
+        existing = db.scalars(select(Chapter).where(Chapter.book_id == book_id).order_by(Chapter.ordinal)).all()
+        if not existing:
+            raise HTTPException(409, "Canonical chapters are not materialized")
+        return existing
     db.commit()  # Release the connection before the R2 read.
     text = source_text(book)
     expected = segment(text, book_id)
@@ -163,8 +171,9 @@ def translate_chapter(db: Session, book_id: str, chapter_id: str, language: str,
     if chapter is None or chapter.book_id != book_id:
         raise HTTPException(404, "Chapter not found")
     db.commit()  # Release the connection before the R2 read.
-    text = source_text(book)
-    if digest(text[chapter.source_start:chapter.source_end]) != chapter.source_hash:
+    text = chapter_text(book, chapter) if book.normalized_storage_key else (
+        source_text(book)[chapter.source_start:chapter.source_end])
+    if digest(text) != chapter.source_hash:
         raise HTTPException(409, "Stored chapter source changed")
     provider, model = provider_config()
     run = db.scalar(select(TranslationRun).where(TranslationRun.chapter_id == chapter_id,
@@ -181,7 +190,7 @@ def translate_chapter(db: Session, book_id: str, chapter_id: str, language: str,
         TranslationRevision.run_id == run.id, TranslationRevision.status == "complete")).all()}
     pending = [unit for unit in units if unit.id not in completed][:max_units]
     for unit in pending:
-        source = text[unit.source_start:unit.source_end]
+        source = text[unit.source_start - chapter.source_start:unit.source_end - chapter.source_start]
         if digest(source) != unit.source_hash:
             raise HTTPException(409, "Stored translation unit changed")
         lines, snapshot, locked = memory_for(db, book_id, chapter.ordinal, source, language)

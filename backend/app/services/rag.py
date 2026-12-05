@@ -219,6 +219,12 @@ def ask_book(
             "chunk_index": item["chunk_index"],
             "text": item["text"],
             "score": item["score"],
+            "chapter_id": item.get("chapter_id"),
+            "source_start": item.get("source_start"),
+            "source_end": item.get("source_end"),
+            "source_unit_ids": item.get("source_unit_ids", []),
+            "canonical_version": item.get("canonical_version"),
+            "source_locator": item.get("source_locator"),
         }
 
     context_parts = []

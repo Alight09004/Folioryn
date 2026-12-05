@@ -35,7 +35,7 @@ def create_job(db: Session, book_id: str, language: str, request_key: str | None
     chapters = materialize(db, book_id)
     book = require_book(db, book_id)
     db.commit()
-    source_hash = digest(source_text(book))
+    source_hash = book.normalized_sha256 or digest(source_text(book))
     prior = db.scalars(select(TranslationRun).join(Chapter).where(
         Chapter.book_id == book_id, TranslationRun.target_language == language)).all()
     if any((r.provider, r.model) != (provider, model) for r in prior):
