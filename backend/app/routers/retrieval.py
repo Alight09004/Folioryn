@@ -5,10 +5,12 @@ from pathlib import Path
 from fastapi import APIRouter, UploadFile, File, HTTPException, Query, Depends
 from sqlalchemy.orm import Session
 from app.core.database import get_db
+from app.core.auth import owner_id, owned_book
 from app.models.book import Book
 from app.services.book_processing import commit_changes, mark_book_failed
 from app.services.book_access import is_readable
 from app.services.retrieval import index_book, search_book
+from app.services.storage import upload_file
 
 
 router = APIRouter(prefix="/books", tags=["Book Retrieval"])
@@ -45,12 +47,22 @@ def index_uploaded_book(file: UploadFile = File(...), db: Session = Depends(get_
         raise HTTPException(400, "Document is empty")
 
     book_id = str(uuid.uuid4())
+    owner = owner_id(db)
+    storage_key = f"users/{owner}/books/{book_id}/original.txt" if owner else None
     book = Book(
         id=book_id, filename=file.filename, title=Path(file.filename).stem,
-        size_bytes=len(raw), character_count=len(text), status="processing",
+        size_bytes=len(raw), character_count=len(text), status="processing", owner_id=owner,
+        storage_key=storage_key,
     )
     db.add(book)
     commit_changes(db)
+
+    if storage_key:
+        try:
+            upload_file(file_bytes=raw, key=storage_key, content_type="text/plain; charset=utf-8")
+        except Exception as exc:
+            mark_book_failed(db, book_id)
+            raise HTTPException(502, "Source upload failed") from exc
 
     book.status = "indexing"
     try:
@@ -60,7 +72,10 @@ def index_uploaded_book(file: UploadFile = File(...), db: Session = Depends(get_
         raise
 
     try:
-        result = index_book(filename=file.filename, text=text, book_id=book_id)
+        args = {"filename": file.filename, "text": text, "book_id": book_id}
+        if owner:
+            args["owner_id"] = owner
+        result = index_book(**args)
         if result["book_id"] != book_id or result["chunks_indexed"] <= 0:
             raise RuntimeError("Invalid indexing result")
     except Exception as exc:
@@ -87,12 +102,17 @@ def search(
     db: Session = Depends(get_db),
 ):
     if book_id:
+        owned_book(db, book_id)
         readable = is_readable(db, book_id)
         db.rollback()
         if not readable:
             raise HTTPException(409, "Book is not ready")
 
-    results = search_book(question=q, book_id=book_id, limit=limit)
+    owner = owner_id(db)
+    args = {"question": q, "book_id": book_id, "limit": limit}
+    if owner:
+        args["owner_id"] = owner
+    results = search_book(**args)
     if not book_id:
         results = [item for item in results if item.get("book_id") and is_readable(db, item["book_id"])]
     return {

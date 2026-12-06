@@ -65,7 +65,11 @@ def segment(text: str, book_id: str) -> list[tuple[Chapter, list[SourceUnit]]]:
 
 
 def require_book(db: Session, book_id: str) -> Book:
-    book = db.get(Book, book_id)
+    if "owner_id" in db.info:
+        from app.core.auth import owned_book
+        book = owned_book(db, book_id)
+    else:
+        book = db.get(Book, book_id)
     if book is None:
         raise HTTPException(404, "Book not found")
     if book.status != "ready":

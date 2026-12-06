@@ -12,6 +12,7 @@ from app.core.database import get_db
 from app.models import (Chapter, SourceUnit, ChapterSummary, ChapterSummaryRevision, TranslationRun, TranslationRevision,
                         GlossaryEntry, GlossaryRevision, CharacterFact, CharacterFactRevision)
 from app.services.chapter_translation import materialize, require_book, translate_chapter, segment, source_text
+from app.services.source_access import unit_text
 from app.services.translation_jobs import mark_stale
 
 router = APIRouter(prefix="/translation/books/{book_id}", tags=["Translation"])
@@ -144,6 +145,28 @@ class TranslationOut(BaseModel):
     model: str
     status: str
     created_at: datetime
+
+
+class ReaderUnit(BaseModel):
+    unit_id: str
+    ordinal: int
+    source_start: int
+    source_end: int
+    original: str
+    translated: str | None
+    revision: int | None
+    provider: str | None
+
+
+class ReaderPage(BaseModel):
+    book_id: str
+    chapter_id: str
+    chapter_title: str
+    target_language: str
+    offset: int
+    limit: int
+    total_units: int
+    units: list[ReaderUnit]
 
 
 class CorrectionOut(BaseModel):
@@ -361,6 +384,34 @@ def translations(book_id: str, chapter_id: str, target_language: str = Query(min
              "revision": r.revision, "translated_text": r.translated_text,
              "memory_snapshot": r.memory_snapshot, "provider": r.provider,
              "model": r.model, "status": r.status, "created_at": r.created_at} for r, u in rows]
+
+
+@router.get("/chapters/{chapter_id}/reader", response_model=ReaderPage)
+def chapter_reader(book_id: str, chapter_id: str, target_language: str = Query(default="Vietnamese", min_length=2),
+                   offset: int = Query(default=0, ge=0), limit: int = Query(default=20, ge=1, le=50),
+                   db: Session = Depends(get_db)):
+    book = require_book(db, book_id)
+    chapter = db.get(Chapter, chapter_id)
+    if chapter is None or chapter.book_id != book_id:
+        raise HTTPException(404, "Chapter not found")
+    total = db.scalar(select(func.count(SourceUnit.id)).where(SourceUnit.chapter_id == chapter_id)) or 0
+    units = db.scalars(select(SourceUnit).where(SourceUnit.chapter_id == chapter_id)
+        .order_by(SourceUnit.ordinal).offset(offset).limit(limit)).all()
+    result = []
+    for unit in units:
+        revision = db.scalar(select(TranslationRevision).where(
+            TranslationRevision.unit_id == unit.id,
+            TranslationRevision.target_language == target_language,
+            TranslationRevision.status == "complete").order_by(TranslationRevision.revision.desc()))
+        result.append({"unit_id": unit.id, "ordinal": unit.ordinal,
+            "source_start": unit.source_start, "source_end": unit.source_end,
+            "original": unit_text(book, chapter, unit),
+            "translated": revision.translated_text if revision else None,
+            "revision": revision.revision if revision else None,
+            "provider": revision.provider if revision else None})
+    return {"book_id": book_id, "chapter_id": chapter_id, "chapter_title": chapter.title,
+        "target_language": target_language, "offset": offset, "limit": limit,
+        "total_units": total, "units": result}
 
 
 @router.post("/chapters/{chapter_id}/units/{unit_id}/corrections", status_code=201, response_model=CorrectionOut)

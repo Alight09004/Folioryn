@@ -34,6 +34,8 @@ def create_job(db: Session, book_id: str, language: str, request_key: str | None
         return existing
     chapters = materialize(db, book_id)
     book = require_book(db, book_id)
+    if language.strip().lower() in {"vietnamese", "vi"} and book.source_language == "vi":
+        raise HTTPException(409, "This book is already in Vietnamese")
     db.commit()
     source_hash = book.normalized_sha256 or digest(source_text(book))
     prior = db.scalars(select(TranslationRun).join(Chapter).where(

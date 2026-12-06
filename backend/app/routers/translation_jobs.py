@@ -108,6 +108,7 @@ def _out(db: Session, job: TranslationJob) -> dict:
 def start_job(book_id: str, body: JobCreate, idempotency_key: str | None = Header(default=None, max_length=120),
               db: Session = Depends(get_db)):
     from app.services.chapter_translation import provider_config
+    require_book(db, book_id)
     provider, _ = provider_config()
     try:
         rate = int(os.getenv("GEMINI_COST_RATE_MICROUSD_PER_MILLION", "0")) if provider == "gemini" else 0

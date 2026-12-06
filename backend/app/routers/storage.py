@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.models.book import Book
+from app.core.auth import owner_id, owned_book
 from app.services.storage import upload_file
 from app.services.retrieval import index_book
 from app.services.book_processing import commit_changes, mark_book_failed
@@ -35,6 +36,14 @@ MAX_FILE_SIZE = 5 * 1024 * 1024
 ALLOWED_TYPES = {
     ".txt": "text/plain; charset=utf-8",
 }
+
+
+def _book_out(book: Book, owner: str | None) -> dict:
+    value = book.to_dict()
+    if owner is not None:
+        value.pop("storage_key", None)
+        value.pop("normalized_storage_key", None)
+    return value
 
 
 # Upload and index a book
@@ -99,14 +108,17 @@ def upload_book_to_storage(
 
         # Generate a canonical book ID
         book_id = str(uuid.uuid4())
+        owner = owner_id(db)
 
         storage_key = (
+            f"users/{owner}/books/{book_id}/original{suffix}" if owner else
             f"books/{book_id}/original{suffix}"
         )
 
         # Step 1: Create metadata in Neon
         book = Book(
             id=book_id,
+            owner_id=owner,
             filename=filename,
             title=Path(filename).stem,
             storage_key=storage_key,
@@ -160,6 +172,7 @@ def upload_book_to_storage(
                 book_id=book_id,
                 filename=filename,
                 text=text,
+                **({"owner_id": owner} if owner else {}),
             )
 
             # Verify consistent book identity
@@ -210,7 +223,7 @@ def upload_book_to_storage(
 
         # Preserve existing API response structure
         return {
-            "book": book.to_dict(),
+            "book": _book_out(book, owner),
             "indexing": indexing_info,
             "message": (
                 "Book uploaded to R2 and "
@@ -229,8 +242,10 @@ def list_books(
     limit: int = Query(default=20, ge=1, le=100),
     db: Session = Depends(get_db),
 ):
+    owner = owner_id(db)
     statement = (
         select(Book)
+        .where(Book.owner_id == owner)
         .order_by(
             Book.created_at.desc(),
             Book.id.desc(),
@@ -241,7 +256,7 @@ def list_books(
 
     books = db.scalars(statement).all()
 
-    return [book.to_dict() for book in books]
+    return [_book_out(book, owner) for book in books]
 
 
 # Retrieve book metadata
@@ -250,12 +265,5 @@ def get_book_details(
     book_id: str,
     db: Session = Depends(get_db),
 ):
-    book = db.get(Book, book_id)
-
-    if book is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Book not found",
-        )
-
-    return book.to_dict()
+    book = owned_book(db, book_id)
+    return _book_out(book, owner_id(db))

@@ -10,6 +10,7 @@ from botocore.config import Config
 from botocore.exceptions import ClientError, BotoCoreError
 from dotenv import load_dotenv
 from fastapi import HTTPException
+from app.services import local_storage
 
 
 # Environment configuration
@@ -22,6 +23,13 @@ R2_BUCKET = os.getenv("R2_BUCKET")
 R2_ENDPOINT = os.getenv("R2_ENDPOINT")
 R2_ACCESS_KEY_ID = os.getenv("R2_ACCESS_KEY_ID")
 R2_SECRET_ACCESS_KEY = os.getenv("R2_SECRET_ACCESS_KEY")
+STORAGE_BACKEND = os.getenv("STORAGE_BACKEND", "r2").lower()
+
+
+def _is_local() -> bool:
+    if STORAGE_BACKEND not in {"r2", "local"}:
+        raise HTTPException(503, "Storage backend is not supported")
+    return STORAGE_BACKEND == "local"
 
 
 # Validate R2 configuration
@@ -81,6 +89,11 @@ def upload_file(
     content_type: str = "text/plain",
 ) -> str:
 
+    if _is_local():
+        from io import BytesIO
+        local_storage.write_stream(BytesIO(file_bytes), key)
+        return key
+
     try:
         client = get_r2_client()
 
@@ -107,6 +120,9 @@ def upload_file(
 
 # Download a file from R2 into memory
 def download_file(key: str) -> bytes:
+
+    if _is_local():
+        return local_storage.read_bytes(key)
 
     try:
         client = get_r2_client()
@@ -154,6 +170,9 @@ def download_file(key: str) -> bytes:
 
 def upload_stream(stream, key: str, content_type: str, sha256: str) -> None:
     """Upload a seekable bounded spool without materializing it in memory."""
+    if _is_local():
+        local_storage.write_stream(stream, key, sha256)
+        return
     validate_r2_config()
     stream.seek(0)
     try:
@@ -165,6 +184,9 @@ def upload_stream(stream, key: str, content_type: str, sha256: str) -> None:
 
 
 def download_to_file(key: str, stream, max_bytes: int = 25 * 1024 * 1024) -> None:
+    if _is_local():
+        local_storage.read_to_file(key, stream, max_bytes)
+        return
     validate_r2_config()
     try:
         response = get_r2_client().get_object(Bucket=R2_BUCKET, Key=key)
@@ -194,6 +216,8 @@ def download_limited(key: str, max_bytes: int) -> bytes:
 def download_range(key: str, start: int, end: int) -> bytes:
     if start < 0 or end <= start:
         raise ValueError("Invalid source range")
+    if _is_local():
+        return local_storage.read_range(key, start, end)
     try:
         response = get_r2_client().get_object(Bucket=R2_BUCKET, Key=key,
                                              Range=f"bytes={start}-{end - 1}")
@@ -208,6 +232,8 @@ def download_range(key: str, start: int, end: int) -> bytes:
 
 
 def object_sha256(key: str) -> str | None:
+    if _is_local():
+        return local_storage.object_sha256(key)
     try:
         response = get_r2_client().head_object(Bucket=R2_BUCKET, Key=key)
         return response.get("Metadata", {}).get("sha256")
@@ -218,6 +244,9 @@ def object_sha256(key: str) -> str | None:
 
 # Delete a file from R2
 def delete_file(key: str) -> bool:
+
+    if _is_local():
+        return local_storage.delete(key)
 
     try:
         client = get_r2_client()

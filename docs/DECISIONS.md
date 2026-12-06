@@ -1,0 +1,13 @@
+# Quyết định và giả định
+
+| Trạng thái | Quyết định | Lý do / hệ quả |
+| --- | --- | --- |
+| Đã xác nhận | Sản phẩm là thư viện riêng tư do người dùng upload; không seed/catalog | Owner phải đến từ auth server; legacy ownerless bị cách ly |
+| Đã xác nhận | UX hiện chỉ dịch sang tiếng Việt khi người dùng bấm bắt đầu | Backend giữ `target_language="Vietnamese"` để tương thích revision cũ; Reader dùng đúng cùng identifier |
+| Đã xác nhận | Dò nguồn từ normalized content bằng local detector, trả `und`/`mul` khi không đủ chứng cứ | Metadata khai báo được đối chiếu, không tự động coi là sự thật; không gọi LLM để dò ngôn ngữ |
+| Đã xác nhận | OCR ngoài phạm vi hiện tại; PDF bất định phải review | Không gắn READY cho nội dung có nguy cơ thiếu nguồn |
+| Đã xác nhận | PostgreSQL queue, worker riêng, local embeddings, Qdrant và private object storage | Tránh thêm Redis/Celery khi chưa có nhu cầu vận hành thực |
+| Đã xác nhận cho dev | Qdrant embedded đóng client sau mỗi thao tác có khóa, mở lại khi cần | API và worker không giữ khóa thư mục đồng thời; chưa kiểm thử tải cao, môi trường public cần Qdrant server riêng hoặc thiết kế truy cập khác |
+| Chưa quyết định | Cơ chế sửa title/author và review provenance | Không suy đoán tên sách từ filename như metadata đáng tin |
+| Chưa quyết định | Ngưỡng chất lượng dịch và corpus đánh giá thực | Automated terminology checks không chứng minh độ trung thành/ngữ điệu |
+| Chưa quyết định | Hạ tầng public, bảo mật mở rộng và giới hạn chi phí | Cần phê duyệt trước Phase D3/deployment/Primary migration |

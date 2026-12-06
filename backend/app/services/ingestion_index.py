@@ -4,21 +4,22 @@ import json
 
 from qdrant_client import models
 
-from app.services.retrieval import COLLECTION, embed_texts, ensure_collection, get_qdrant_client
+from app.services.retrieval import COLLECTION, embed_texts, ensure_collection, get_qdrant_client, with_qdrant
 
 
+@with_qdrant
 def upsert_batch(book, text: str, chunks: list, chapters: dict[str, int]) -> None:
     if not chunks or len(chunks) > 64:
         raise ValueError("Index batch must contain 1–64 chunks")
-    ensure_collection()
     vectors = embed_texts([text[c.source_start:c.source_end] for c in chunks])
     if len(vectors) != len(chunks):
         raise RuntimeError("Embedding batch size mismatch")
+    ensure_collection()
     points = []
     for chunk, vector in zip(chunks, vectors):
         locator = json.loads(chunk.locator_json)
         points.append(models.PointStruct(id=chunk.id, vector=vector, payload={
-            "book_id": book.id, "filename": book.filename,
+            "book_id": book.id, "owner_id": book.owner_id, "filename": book.filename,
             "chapter": chapters[chunk.chapter_id], "chapter_id": chunk.chapter_id,
             "chunk_index": chunk.ordinal - 1, "start": chunk.source_start,
             "end": chunk.source_end, "source_start": chunk.source_start,
@@ -32,6 +33,7 @@ def upsert_batch(book, text: str, chunks: list, chapters: dict[str, int]) -> Non
     verify_ids([c.id for c in chunks])
 
 
+@with_qdrant
 def verify_ids(ids: list[str]) -> None:
     client = get_qdrant_client()
     found = client.retrieve(collection_name=COLLECTION, ids=ids,
