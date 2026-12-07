@@ -26,6 +26,7 @@ class Extraction:
     warnings: list[str] = field(default_factory=list)
     needs_review: bool = False
     language: str | None = None
+    pipeline_fingerprint: str | None = None
 
 
 def sniff(path: Path, filename: str) -> str:

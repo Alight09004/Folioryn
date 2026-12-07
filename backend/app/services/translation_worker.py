@@ -53,14 +53,15 @@ def db_now(db: Session) -> datetime:
     return db.scalar(select(func.now()))
 
 
-def claim(factory: sessionmaker, owner: str) -> tuple[str, str] | None:
+def claim(factory: sessionmaker, owner: str, job_id: str | None = None) -> tuple[str, str] | None:
     with factory() as db:
         eligible = or_(
             and_(TranslationJob.status.in_(("queued", "waiting_retry")),
                  or_(TranslationJob.next_attempt_at.is_(None), TranslationJob.next_attempt_at <= func.now())),
             and_(TranslationJob.status == "running", TranslationJob.lease_expires_at < func.now()),
         )
-        job = db.scalar(select(TranslationJob).where(eligible)
+        filters = (eligible, TranslationJob.id == job_id) if job_id else (eligible,)
+        job = db.scalar(select(TranslationJob).where(*filters)
                         .order_by(TranslationJob.created_at, TranslationJob.id)
                         .with_for_update(skip_locked=True).limit(1))
         if job is None:
@@ -545,8 +546,8 @@ def process_claim(factory: sessionmaker, job_id: str, token: str) -> None:
                 db.rollback()
 
 
-def run_once(factory: sessionmaker, owner: str) -> str | None:
-    claimed = claim(factory, owner)
+def run_once(factory: sessionmaker, owner: str, job_id: str | None = None) -> str | None:
+    claimed = claim(factory, owner, job_id)
     if claimed is None:
         return None
     process_claim(factory, *claimed)

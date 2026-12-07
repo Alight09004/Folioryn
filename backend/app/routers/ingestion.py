@@ -15,8 +15,9 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.auth import owner_id, owned_book
-from app.models import Book, Chapter, IngestionJob, SourceUnit
+from app.models import Book, Chapter, DocumentBlock, IngestionJob, SourceUnit, ExtractionRun, ExtractionPage
 from app.services.parsers.base import ExtractionError, sniff
+from app.services.ingestion_jobs import retry_ocr_required
 from app.services.source_access import chapter_text, unit_text
 from app.services.storage import object_sha256, upload_stream
 
@@ -204,7 +205,13 @@ def list_jobs(book_id: str, limit: int = Query(default=20, ge=1, le=100),
 @router.post("/jobs/{job_id}/retry", response_model=JobOut)
 def retry(job_id: str, db: Session = Depends(get_db)):
     job = _job(db, job_id)
-    if job.status not in {"failed", "waiting_retry"} or job.attempts >= job.max_attempts or job.stage == "upload":
+    if job.status == "ocr_required":
+        try:
+            retry_ocr_required(db, job, owner_id(db))
+        except ValueError as exc:
+            raise HTTPException(409, "OCR retry is unavailable for this book") from exc
+        return _out(job)
+    if job.status not in {"failed", "waiting_retry", "ocr_required"} or job.attempts >= job.max_attempts or job.stage == "upload":
         raise HTTPException(409, "Job cannot be retried")
     job.status = "queued"
     job.error_code = None
@@ -232,6 +239,14 @@ def accept_review(job_id: str, body: ReviewDecision, db: Session = Depends(get_d
     job = _job(db, job_id)
     if job.status != "needs_review":
         raise HTTPException(409, "Job is not awaiting extraction review")
+    if job.source_format == "pdf":
+        run = db.scalar(select(ExtractionRun).where(ExtractionRun.job_id == job.id)
+                        .order_by(ExtractionRun.created_at.desc()).limit(1))
+        if not run:
+            raise HTTPException(409, "PDF page evidence is unavailable")
+        pages = db.scalars(select(ExtractionPage).where(ExtractionPage.run_id == run.id)).all()
+        if len(pages) != run.expected_pages or any(page.method == "uncertain" for page in pages):
+            raise HTTPException(409, "PDF has missing or uncertain page content; review cannot override extraction integrity")
     warnings = json.loads(job.warnings_json)
     warnings.append("human_review_accepted:" + body.reason[:200])
     job.warnings_json = json.dumps(warnings)
@@ -254,11 +269,17 @@ def source(book_id: str, chapter_id: str, offset: int = Query(default=0, ge=0),
     text = chapter_text(book, chapter)
     units = db.scalars(select(SourceUnit).where(SourceUnit.chapter_id == chapter_id)
                        .order_by(SourceUnit.ordinal)).all()
+    from app.services.citation_provenance import locator_from_blocks
+    blocks = db.scalars(select(DocumentBlock).where(DocumentBlock.book_id == book_id,
+        DocumentBlock.canonical_version == chapter.canonical_version,
+        DocumentBlock.source_start < chapter.source_end,
+        DocumentBlock.source_end > chapter.source_start).order_by(DocumentBlock.ordinal)).all()
     return {"book_id": book_id, "chapter_id": chapter_id, "chapter_ordinal": chapter.ordinal,
             "offset": offset, "total_characters": len(text), "text": text[offset:offset + limit],
             "units": [{"id": u.id, "ordinal": u.ordinal,
                        "source_start": u.source_start, "source_end": u.source_end,
-                       "locator": json.loads(u.source_locator) if u.source_locator else None}
+                       "locator": locator_from_blocks(blocks, u.source_start, u.source_end,
+                           json.loads(u.source_locator) if u.source_locator else None)}
                       for u in units if u.source_start < chapter.source_start + offset + limit and
                       u.source_end > chapter.source_start + offset]}
 
@@ -272,6 +293,10 @@ def source_passage(book_id: str, unit_id: str, db: Session = Depends(get_db)):
     chapter = db.get(Chapter, unit.chapter_id) if unit else None
     if chapter is None or chapter.book_id != book_id:
         raise HTTPException(404, "Source passage not found")
+    from app.services.citation_provenance import locator_for_span
+    locator = locator_for_span(db, book_id, unit.canonical_version,
+        unit.source_start, unit.source_end,
+        json.loads(unit.source_locator) if unit.source_locator else None)
     return {"book_id": book_id, "chapter_id": chapter.id, "unit_id": unit.id,
             "ordinal": unit.ordinal, "text": unit_text(book, chapter, unit),
-            "locator": json.loads(unit.source_locator) if unit.source_locator else None}
+            "locator": locator}

@@ -1,5 +1,5 @@
 from app.models.book import Book
-from app.models.ingestion import IngestionJob, DocumentBlock, RetrievalChunk
+from app.models.ingestion import IngestionJob, DocumentBlock, RetrievalChunk, ExtractionRun, ExtractionPage
 from app.models.identity import User, LoginSession, Conversation, ConversationMessage
 from app.models.translation import (Chapter, SourceUnit, ChapterSummary, TranslationRun, TranslationRevision,
                                     GlossaryEntry, GlossaryRevision, CharacterFact, CharacterFactRevision,
@@ -9,4 +9,4 @@ from app.models.translation import (Chapter, SourceUnit, ChapterSummary, Transla
 __all__ = ["Book", "Chapter", "SourceUnit", "ChapterSummary", "TranslationRun", "TranslationRevision",
            "GlossaryEntry", "GlossaryRevision", "CharacterFact", "CharacterFactRevision",
            "TranslationJob", "TranslationAttempt", "TranslationProposal", "ChapterSummaryRevision",
-           "TranslationStaleUnit", "IngestionJob", "DocumentBlock", "RetrievalChunk"]
+           "TranslationStaleUnit", "IngestionJob", "DocumentBlock", "RetrievalChunk", "ExtractionRun", "ExtractionPage"]

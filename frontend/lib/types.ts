@@ -6,7 +6,7 @@ export type Book = {
   chapter_count: number; character_count: number; created_at: string;
 };
 export type IngestionJob = {
-  id: string; book_id: string; status: string; stage: string;
+  id: string; book_id: string; status: string; stage: string; source_format: string;
   expected_sections: number; processed_sections: number;
   expected_chunks: number; indexed_chunks: number; warnings: string[];
   error_code: string | null;

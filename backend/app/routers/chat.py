@@ -66,12 +66,22 @@ def list_conversations(book_id: str | None = None, limit: int = Query(20, ge=1, 
 @router.get("/conversations/{conversation_id}/messages")
 def conversation_messages(conversation_id: str, limit: int = Query(100, ge=1, le=100),
                           db: Session = Depends(get_db)):
-    _conversation(db, conversation_id)
+    conversation = _conversation(db, conversation_id)
     rows = db.scalars(select(ConversationMessage).where(
         ConversationMessage.conversation_id == conversation_id).order_by(
         ConversationMessage.created_at, ConversationMessage.id).limit(limit)).all()
-    return [{"id": x.id, "role": x.role, "content": x.content,
-             "citations": json.loads(x.citations_json)} for x in rows]
+    from app.services.citation_provenance import locator_for_span
+    messages = []
+    for row in rows:
+        citations = json.loads(row.citations_json)
+        for citation in citations:
+            if citation.get("book_id") == conversation.book_id:
+                citation["source_locator"] = locator_for_span(db, conversation.book_id,
+                    citation.get("canonical_version"), citation.get("source_start"),
+                    citation.get("source_end"), citation.get("source_locator"))
+        messages.append({"id": row.id, "role": row.role, "content": row.content,
+                         "citations": citations})
+    return messages
 
 
 @router.post("/ask")
@@ -90,6 +100,11 @@ def ask_question(request: AskRequest, db: Session = Depends(get_db)):
     if owner:
         args["owner_id"] = owner
     result = ask_book(**args)
+    from app.services.citation_provenance import locator_for_span
+    for citation in result.get("citations", []):
+        citation["source_locator"] = locator_for_span(db, citation["book_id"],
+            citation.get("canonical_version"), citation.get("source_start"),
+            citation.get("source_end"), citation.get("source_locator"))
     if request.conversation_id:
         db.add_all([
             ConversationMessage(conversation_id=request.conversation_id, role="user",

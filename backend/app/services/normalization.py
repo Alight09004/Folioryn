@@ -31,8 +31,12 @@ class Canonical:
 
 
 def build(book_id: str, source_hash: str, extracted: Extraction,
-          max_chars: int = 10_000_000, max_unit_chars: int = 1800) -> Canonical:
-    version = sha(source_hash + ":" + VERSION)
+          max_chars: int = 10_000_000, max_unit_chars: int = 1800,
+          pipeline_version: str = VERSION) -> Canonical:
+    # OCR output can change when its configuration or page transcription changes.
+    # Keep legacy TXT and existing D1 versions stable when no fingerprint is set.
+    version = sha(source_hash + ":" + pipeline_version +
+                  (":" + extracted.pipeline_fingerprint if extracted.pipeline_fingerprint else ""))
     parts = []
     blocks = []
     char_pos = byte_pos = 0
@@ -77,43 +81,59 @@ def build(book_id: str, source_hash: str, extracted: Extraction,
         chapter["id"] = stable(book_id, version, "chapter", chapter["ordinal"], chapter["start"])
         chapter["hash"] = sha(text[chapter["start"]:chapter["end"]])
         chapter["locator"] = chapter["blocks"][0]["locator"]
-        cursor = chapter["start"]
-        unit_number = 0
-        while cursor < chapter["end"]:
-            stop = min(cursor + max_unit_chars, chapter["end"])
-            if stop < chapter["end"]:
-                boundary = text.rfind("\n\n", cursor + max_unit_chars // 2, stop)
-                if boundary > cursor:
-                    stop = boundary + 2
+        # New OCR extractions keep page/method boundaries in both translation
+        # units and retrieval chunks. A citation for page N must never contain
+        # source text from page N+1. Legacy canonical IDs remain unchanged.
+        ranges = [(chapter["start"], chapter["end"], chapter["locator"])]
+        if extracted.pipeline_fingerprint:
+            scoped = chapter["blocks"]
+            ranges = []
+            for index, block in enumerate(scoped):
+                following = scoped[index + 1] if index + 1 < len(scoped) else None
+                start = block["start"]
+                end = following["start"] if following else chapter["end"]
+                locator = block["locator"]
+                if ranges and (ranges[-1][2].get("page"), ranges[-1][2].get("extraction_method")) == (
+                    locator.get("page"), locator.get("extraction_method")):
+                    ranges[-1] = (ranges[-1][0], end, ranges[-1][2])
                 else:
-                    boundary = text.rfind(" ", cursor + max_unit_chars // 2, stop)
+                    ranges.append((start, end, locator))
+        unit_number = 0
+        for range_start, range_end, locator in ranges:
+            cursor = range_start
+            while cursor < range_end:
+                stop = min(cursor + max_unit_chars, range_end)
+                if stop < range_end:
+                    boundary = text.rfind("\n\n", cursor + max_unit_chars // 2, stop)
                     if boundary > cursor:
-                        stop = boundary + 1
-            if stop <= cursor:
-                raise ExtractionError("segmentation_failed", "Cannot segment document")
-            if text[cursor:stop].strip():
-                unit_number += 1
-                locator = next((b["locator"] for b in chapter["blocks"] if b["start"] <= cursor < b["end"]),
-                               chapter["locator"])
-                units.append({"id": stable(book_id, version, "unit", chapter["ordinal"], unit_number, cursor),
-                    "chapter_id": chapter["id"], "ordinal": unit_number, "start": cursor,
-                    "end": stop, "hash": sha(text[cursor:stop]), "locator": locator})
-            cursor = stop
-        cursor = chapter["start"]
-        while cursor < chapter["end"]:
-            stop = min(cursor + 900, chapter["end"])
-            if text[cursor:stop].strip():
-                ordinal = len(chunks) + 1
-                chunk_id = stable(book_id, version, "chunk", ordinal, cursor, sha(text[cursor:stop]))
-                chunks.append({"id": chunk_id, "ordinal": ordinal, "chapter_id": chapter["id"],
-                    "start": cursor, "end": stop, "hash": sha(text[cursor:stop]),
-                    "locator": next((b["locator"] for b in chapter["blocks"] if b["start"] <= cursor < b["end"]),
-                                    chapter["locator"]),
-                    "unit_ids": [u["id"] for u in units if u["chapter_id"] == chapter["id"] and
-                                 u["start"] < stop and u["end"] > cursor]})
-            if stop == chapter["end"]:
-                break
-            cursor = stop - 120
+                        stop = boundary + 2
+                    else:
+                        boundary = text.rfind(" ", cursor + max_unit_chars // 2, stop)
+                        if boundary > cursor:
+                            stop = boundary + 1
+                if stop <= cursor:
+                    raise ExtractionError("segmentation_failed", "Cannot segment document")
+                if text[cursor:stop].strip():
+                    unit_number += 1
+                    units.append({"id": stable(book_id, version, "unit", chapter["ordinal"], unit_number, cursor),
+                        "chapter_id": chapter["id"], "ordinal": unit_number, "start": cursor,
+                        "end": stop, "hash": sha(text[cursor:stop]), "locator": locator})
+                cursor = stop
+        for range_start, range_end, locator in ranges:
+            cursor = range_start
+            while cursor < range_end:
+                stop = min(cursor + 900, range_end)
+                if text[cursor:stop].strip():
+                    ordinal = len(chunks) + 1
+                    chunk_id = stable(book_id, version, "chunk", ordinal, cursor, sha(text[cursor:stop]))
+                    chunks.append({"id": chunk_id, "ordinal": ordinal, "chapter_id": chapter["id"],
+                        "start": cursor, "end": stop, "hash": sha(text[cursor:stop]),
+                        "locator": locator,
+                        "unit_ids": [u["id"] for u in units if u["chapter_id"] == chapter["id"] and
+                                     u["start"] < stop and u["end"] > cursor]})
+                if stop == range_end:
+                    break
+                cursor = stop - 120
         del chapter["blocks"]
     if not chunks or not units:
         raise ExtractionError("incomplete_document", "Document has no translation or retrieval units")

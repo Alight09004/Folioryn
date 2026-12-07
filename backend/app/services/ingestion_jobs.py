@@ -15,10 +15,10 @@ from fastapi import HTTPException
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.models import Book, Chapter, DocumentBlock, IngestionJob, RetrievalChunk, SourceUnit
+from app.models import Book, Chapter, DocumentBlock, IngestionJob, RetrievalChunk, SourceUnit, ExtractionRun, ExtractionPage
 from app.services.ingestion_index import upsert_batch, verify_ids
 from app.services.normalization import build
-from app.services.parsers.base import ExtractionError, sniff
+from app.services.parsers.base import Extraction, ExtractionError, ParsedBlock, sniff
 from app.services.source_language import detect_source_language
 from app.services.storage import download_limited, download_to_file, object_sha256, upload_stream
 
@@ -32,16 +32,177 @@ RETRYABLE = {"storage_unavailable", "index_unavailable", "database_unavailable"}
 TEMP_ROOT = Path(__file__).resolve().parents[2] / "data" / "ingestion_tmp"
 
 
+def _pdf_checkpointed(factory: sessionmaker, job_id: str, token: str, path: Path,
+                      book_id: str, book_owner: str | None, source_hash: str) -> Extraction:
+    """Persist each verified page before moving to the next; never OCR under a DB lock."""
+    from app.services.ocr_pdf import extract_page, open_documents
+    if not book_owner:
+        raise ExtractionError("owner_required", "Private OCR requires an owned book")
+    deadline = time.monotonic() + MAX_STAGE_SECONDS
+    native, rendered = open_documents(path)
+    try:
+        total = len(native.pages)
+        if not 0 < total <= MAX_PDF_PAGES:
+            raise ExtractionError("resource_limit", "PDF page count exceeds the configured limit")
+        config_hash = hashlib.sha256(json.dumps({"engine": "tesseract5-pdfium2-v6",
+            "dpi": os.getenv("OCR_RENDER_DPI", "180"),
+            "min_conf": os.getenv("OCR_MIN_MEAN_CONFIDENCE", "45")}, sort_keys=True).encode()).hexdigest()
+        with factory() as db:
+            job = owns(db, job_id, token)
+            if not job:
+                raise RuntimeError("Ingestion lease was lost")
+            run = db.scalar(select(ExtractionRun).where(ExtractionRun.job_id == job_id,
+                ExtractionRun.source_sha256 == source_hash,
+                ExtractionRun.config_hash == config_hash).order_by(ExtractionRun.created_at.desc()).limit(1))
+            if not run:
+                run = ExtractionRun(id=str(uuid.uuid4()), job_id=job_id, book_id=book_id,
+                    owner_id=book_owner, source_sha256=source_hash,
+                    engine_version="tesseract5-pdfium2-v6", config_hash=config_hash,
+                    status="processing", expected_pages=total)
+                db.add(run)
+            elif run.expected_pages != total or run.book_id != book_id or run.owner_id != book_owner:
+                raise ExtractionError("source_mismatch", "PDF checkpoint ownership or page count changed")
+            db.commit()
+            run_id = run.id
+        prefix = (f"users/{book_owner}/books/{book_id}" if book_owner else f"books/{book_id}")
+        # Native pages provide a reliable OCR language hint, without assuming Vietnamese.
+        hint = " ".join((page.extract_text() or "")[:500] for page in native.pages[:min(total, 4)])
+        detected = detect_source_language(hint)
+        language = {"vi": "vie+eng", "fr": "fra+eng", "en": "eng"}.get(detected.code, "eng+vie")
+        ocr_sample = ""
+        running_chars = 0
+        for page_number, page in enumerate(native.pages, 1):
+            if time.monotonic() > deadline:
+                raise ExtractionError("resource_limit", "PDF extraction time budget was reached")
+            with factory() as db:
+                active = owns(db, job_id, token)
+                if not active:
+                    raise RuntimeError("Ingestion lease was lost")
+                if active.desired_state == "cancel":
+                    raise ExtractionError("canceled", "Ingestion was canceled")
+                saved = db.scalar(select(ExtractionPage).where(ExtractionPage.run_id == run_id,
+                                  ExtractionPage.page_number == page_number))
+                db.commit()
+            if saved:
+                if object_sha256(saved.artifact_key) != saved.artifact_sha256:
+                    raise ExtractionError("source_mismatch", "Page checkpoint artifact changed")
+                record = json.loads(download_limited(saved.artifact_key, 2 * 1024 * 1024))
+                running_chars += sum(len(block["text"]) for block in record["blocks"])
+                if running_chars > MAX_CHARS:
+                    raise ExtractionError("resource_limit", "PDF extracted text exceeds the configured limit")
+                if saved.method in {"ocr", "hybrid"} and detected.code in {"und", "mul"}:
+                    ocr_sample += " " + " ".join(block["text"] for block in record["blocks"]
+                        if block["locator"].get("extraction_method") == "ocr")[:1600]
+                    if len(ocr_sample) >= 160:
+                        selected = detect_source_language(ocr_sample)
+                        if selected.code in {"en", "vi", "fr"}:
+                            language = {"en": "eng", "vi": "vie+eng", "fr": "fra+eng"}[selected.code]
+                            detected = selected
+                continue
+            renew(factory, job_id, token)
+            try:
+                result = extract_page(page, rendered, page_number, language)
+            finally:
+                page.close()
+            running_chars += sum(len(block.text) for block in result.blocks)
+            if running_chars > MAX_CHARS:
+                raise ExtractionError("resource_limit", "PDF extracted text exceeds the configured limit")
+            if result.method in {"ocr", "hybrid"} and detected.code in {"und", "mul"}:
+                ocr_sample += " " + " ".join(block.text for block in result.blocks
+                     if block.locator.get("extraction_method") == "ocr")[:1600]
+                if len(ocr_sample) >= 160:
+                    selected = detect_source_language(ocr_sample)
+                    if selected.code in {"en", "vi", "fr"}:
+                        language = {"en": "eng", "vi": "vie+eng", "fr": "fra+eng"}[selected.code]
+                        detected = selected
+            artifact = json.dumps({"blocks": [{"text": b.text, "kind": b.kind,
+                  "locator": b.locator, "formatting": b.formatting} for b in result.blocks],
+                  "warnings": result.warnings, "needs_review": result.needs_review},
+                  ensure_ascii=False).encode("utf-8")
+            if len(artifact) > 2 * 1024 * 1024:
+                raise ExtractionError("resource_limit", "PDF page extraction artifact exceeds its budget")
+            digest = hashlib.sha256(artifact).hexdigest()
+            key = f"{prefix}/extraction/{run_id}/page-{page_number:05d}-{digest}.json"
+            with tempfile.TemporaryFile() as stream:
+                stream.write(artifact)
+                stream.seek(0)
+                upload_stream(stream, key, "application/json", digest)
+            if object_sha256(key) != digest:
+                raise ExtractionError("storage_unavailable", "Page checkpoint could not be verified")
+            with factory() as db:
+                active = owns(db, job_id, token)
+                if not active:
+                    raise RuntimeError("Ingestion lease was lost")
+                if not db.scalar(select(ExtractionPage.id).where(ExtractionPage.run_id == run_id,
+                                 ExtractionPage.page_number == page_number)):
+                    db.add(ExtractionPage(id=str(uuid.uuid4()), run_id=run_id, page_number=page_number,
+                        method=result.method, artifact_key=key, artifact_sha256=digest,
+                        confidence=round(result.confidence) if result.confidence is not None else None,
+                        needs_review=int(result.needs_review)))
+                active.expected_sections = total
+                active.processed_sections = page_number
+                db.commit()
+        with factory() as db:
+            pages = db.scalars(select(ExtractionPage).where(ExtractionPage.run_id == run_id)
+                              .order_by(ExtractionPage.page_number)).all()
+            if len(pages) != total or any(p.page_number != i for i, p in enumerate(pages, 1)):
+                raise ExtractionError("incomplete_document", "PDF page checkpoints have a gap")
+        blocks, warnings = [], []
+        needs_review = False
+        for entry in pages:
+            data = download_limited(entry.artifact_key, 2 * 1024 * 1024)
+            if hashlib.sha256(data).hexdigest() != entry.artifact_sha256:
+                raise ExtractionError("source_mismatch", "Page checkpoint content changed")
+            record = json.loads(data)
+            blocks.extend(ParsedBlock(**item) for item in record["blocks"])
+            warnings.extend(record["warnings"])
+            needs_review |= record["needs_review"]
+        if not blocks:
+            raise ExtractionError("ocr_required", "No verified source text was recovered")
+        with factory() as db:
+            active = owns(db, job_id, token)
+            if not active:
+                raise RuntimeError("Ingestion lease was lost")
+            db.get(ExtractionRun, run_id).status = "pages_complete"
+            db.commit()
+        fingerprint = hashlib.sha256((config_hash + ":" + ":".join(
+            page.artifact_sha256 for page in pages)).encode()).hexdigest()
+        return Extraction(blocks, total, len(pages), warnings, needs_review,
+                          pipeline_fingerprint=fingerprint)
+    finally:
+        native.close()
+        rendered.close()
+
+
 def db_now(db: Session):
     return db.scalar(select(func.now()))
 
 
-def claim(factory: sessionmaker, owner: str) -> tuple[str, str] | None:
+def retry_ocr_required(db: Session, job: IngestionJob, owner: str) -> None:
+    """Explicit recovery for a previously blocked, owner-scoped PDF without canonical content."""
+    book = db.get(Book, job.book_id)
+    if (not book or not owner or book.owner_id != owner or job.source_format != "pdf"
+            or job.stage != "parse" or job.status != "ocr_required"
+            or job.attempts >= job.max_attempts or book.normalized_storage_key
+            or db.scalar(select(Chapter.id).where(Chapter.book_id == book.id).limit(1))):
+        raise ValueError("OCR retry is not available for this book")
+    job.status = "queued"
+    job.error_code = None
+    job.next_attempt_at = None
+    job.desired_state = "run"
+    book.status = "processing"
+    book.extraction_status = "processing"
+    db.commit()
+
+
+def claim(factory: sessionmaker, owner: str, job_id: str | None = None) -> tuple[str, str] | None:
     with factory() as db:
         eligible = or_(and_(IngestionJob.status.in_(("queued", "waiting_retry")),
                            or_(IngestionJob.next_attempt_at.is_(None), IngestionJob.next_attempt_at <= func.now())),
                        and_(IngestionJob.status == "running", IngestionJob.lease_expires_at < func.now()))
-        job = db.scalar(select(IngestionJob).where(eligible).order_by(IngestionJob.created_at, IngestionJob.id)
+        filters = (eligible, IngestionJob.id == job_id) if job_id else (eligible,)
+        job = db.scalar(select(IngestionJob).where(*filters)
+                        .order_by(IngestionJob.created_at, IngestionJob.id)
                         .with_for_update(skip_locked=True).limit(1))
         if not job:
             return None
@@ -109,9 +270,12 @@ def _set_failure(factory: sessionmaker, job_id: str, token: str, code: str, retr
             db.rollback()
             return
         book = db.get(Book, job.book_id)
-        job.attempts += 1
+        if code != "canceled":
+            job.attempts += 1
         job.error_code = code[:60]
-        if code in {"ocr_required", "fixed_layout_unsupported", "drm_unsupported"}:
+        if code == "canceled":
+            job.status = "canceled"
+        elif code in {"ocr_required", "fixed_layout_unsupported", "drm_unsupported"}:
             job.status = code
         elif code == "needs_review":
             job.status = "needs_review"
@@ -120,7 +284,7 @@ def _set_failure(factory: sessionmaker, job_id: str, token: str, code: str, retr
             job.next_attempt_at = db_now(db) + timedelta(seconds=min(60, 5 * job.attempts))
         else:
             job.status = "failed"
-        book.status = "failed" if job.status == "failed" else "processing"
+        book.status = "failed" if job.status == "failed" else "canceled" if job.status == "canceled" else "processing"
         book.extraction_status = job.status
         job.lease_token = None
         job.lease_expires_at = None
@@ -174,10 +338,12 @@ def _parse_stage(factory: sessionmaker, job_id: str, token: str) -> None:
                 active.expected_sections = total
                 active.processed_sections = done
                 db.commit()
-        extracted = _parse(source_path, fmt, progress)
+        extracted = (_pdf_checkpointed(factory, job_id, token, source_path, book_id, book_owner, expected)
+                     if fmt == "pdf" else _parse(source_path, fmt, progress))
         if extracted.expected_sections != extracted.processed_sections:
             raise ExtractionError("incomplete_document", "Not all source sections were processed")
-        canonical = build(book_id, expected, extracted, MAX_CHARS)
+        canonical = build(book_id, expected, extracted, MAX_CHARS,
+                          pipeline_version="d1-ocr-v1" if fmt == "pdf" else "d1-nfc-v1")
         language = detect_source_language(canonical.text, extracted.language)
         if language.warning:
             extracted.warnings.append(language.warning)
@@ -249,6 +415,7 @@ def _parse_stage(factory: sessionmaker, job_id: str, token: str) -> None:
         book.character_count = len(canonical.text)
         book.chapter_count = len(canonical.chapters)
         job.expected_sections = extracted.expected_sections
+        job.canonical_version = canonical.version
         job.processed_sections = extracted.processed_sections
         job.expected_chunks = len(canonical.chunks)
         job.extracted_characters = len(canonical.text)
@@ -409,8 +576,8 @@ def process_claim(factory: sessionmaker, job_id: str, token: str) -> None:
         _set_failure(factory, job_id, token, code, True)
 
 
-def run_once(factory: sessionmaker, owner: str) -> str | None:
-    claimed = claim(factory, owner)
+def run_once(factory: sessionmaker, owner: str, job_id: str | None = None) -> str | None:
+    claimed = claim(factory, owner, job_id)
     if not claimed:
         return None
     process_claim(factory, *claimed)

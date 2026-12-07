@@ -26,7 +26,7 @@ a { color: inherit; }
 .topnav a:hover { color: var(--accent); }
 .eyebrow { text-transform: uppercase; letter-spacing: .13em; font-size: .72rem; font-weight: 700; color: var(--accent); }
 h1, h2, h3, p { margin-top: 0; }
-h1, h2, h3, .book-title, .reading-text { font-family: Georgia, 'Times New Roman', serif; }
+h1, h2, h3, .book-title, .reading-text { font-family: Cambria, 'Times New Roman', Georgia, serif; }
 h1 { font-size: clamp(2.8rem, 6vw, 5.6rem); line-height: 1.05; letter-spacing: -.055em; }
 h2 { font-size: clamp(1.9rem, 3vw, 2.8rem); line-height: 1.13; letter-spacing: -.035em; }
 h3 { font-size: 1.35rem; line-height: 1.25; }
