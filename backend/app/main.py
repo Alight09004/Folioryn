@@ -5,6 +5,7 @@ from app.routers.chat import router as chat_router
 from app.routers.retrieval import router as retrieval_router
 from app.routers.storage import router as storage_router
 from app.routers.translation import router as translation_router
+from app.routers.translation_jobs import router as translation_jobs_router
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
@@ -17,6 +18,7 @@ app.include_router(retrieval_router)
 app.include_router(chat_router)
 app.include_router(storage_router)
 app.include_router(translation_router)
+app.include_router(translation_jobs_router)
 
 MAX_FILE_SIZE = 2 * 1024 * 1024
 

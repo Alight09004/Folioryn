@@ -1,0 +1,523 @@
+import hashlib
+import json
+import math
+import threading
+import time
+import uuid
+from collections import OrderedDict
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+
+from sqlalchemy import and_, func, or_, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.models import (Book, Chapter, SourceUnit, TranslationAttempt, TranslationJob,
+                        TranslationProposal, TranslationRevision, TranslationRun, TranslationStaleUnit)
+from app.services.chapter_translation import MAX_CONTEXT_CHARS, digest, memory_for, source_text
+from app.services.translation import generate_recap, translate_units
+
+LEASE_SECONDS = 90
+HEARTBEAT_SECONDS = 15
+MAX_BATCH_CHARS = 5000
+SOURCE_CACHE_TTL_SECONDS = 60
+_source_cache: OrderedDict[tuple[str, str], tuple[float, str]] = OrderedDict()
+
+
+class SourceChangedError(Exception):
+    pass
+
+
+class JobConfigurationError(Exception):
+    pass
+
+
+def load_job_source(book: Book, expected_hash: str) -> str:
+    key = (book.storage_key, expected_hash)
+    cached = _source_cache.get(key)
+    if cached and time.monotonic() - cached[0] < SOURCE_CACHE_TTL_SECONDS:
+        _source_cache.move_to_end(key)
+        return cached[1]
+    source = source_text(book)
+    if digest(source) != expected_hash:
+        raise SourceChangedError()
+    _source_cache[key] = (time.monotonic(), source)
+    _source_cache.move_to_end(key)
+    while len(_source_cache) > 2:
+        _source_cache.popitem(last=False)
+    return source
+
+
+def db_now(db: Session) -> datetime:
+    return db.scalar(select(func.now()))
+
+
+def claim(factory: sessionmaker, owner: str) -> tuple[str, str] | None:
+    with factory() as db:
+        eligible = or_(
+            and_(TranslationJob.status.in_(("queued", "waiting_retry")),
+                 or_(TranslationJob.next_attempt_at.is_(None), TranslationJob.next_attempt_at <= func.now())),
+            and_(TranslationJob.status == "running", TranslationJob.lease_expires_at < func.now()),
+        )
+        job = db.scalar(select(TranslationJob).where(eligible)
+                        .order_by(TranslationJob.created_at, TranslationJob.id)
+                        .with_for_update(skip_locked=True).limit(1))
+        if job is None:
+            return None
+        now = db_now(db)
+        for attempt in db.scalars(select(TranslationAttempt).where(
+                TranslationAttempt.job_id == job.id, TranslationAttempt.status == "reserved")).all():
+            attempt.status = "abandoned"
+            attempt.error_code = "lease_expired"
+            attempt.finished_at = now
+        token = str(uuid.uuid4())
+        job.lease_owner = owner
+        job.lease_token = token
+        job.lease_generation += 1
+        job.lease_expires_at = now + timedelta(seconds=LEASE_SECONDS)
+        job.status = "running"
+        job.next_attempt_at = None
+        db.commit()
+        return job.id, token
+
+
+def owns(db: Session, job_id: str, token: str) -> TranslationJob | None:
+    job = db.scalar(select(TranslationJob).where(TranslationJob.id == job_id).with_for_update())
+    if job is None or job.lease_token != token or job.lease_expires_at is None:
+        return None
+    if job.lease_expires_at <= db_now(db):
+        return None
+    return job
+
+
+@contextmanager
+def heartbeat(factory: sessionmaker, job_id: str, token: str):
+    stop = threading.Event()
+    def renew():
+        while not stop.wait(HEARTBEAT_SECONDS):
+            try:
+                with factory() as db:
+                    job = owns(db, job_id, token)
+                    if job is None:
+                        return
+                    job.lease_expires_at = db_now(db) + timedelta(seconds=LEASE_SECONDS)
+                    db.commit()
+            except Exception:
+                # The post-call fencing check still prevents a stale result.
+                return
+    thread = threading.Thread(target=renew, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=1)
+
+
+def _estimate(chars: int, outputs: int) -> int:
+    # Conservative token reservation, including the maximum output allocation.
+    return math.ceil(chars / 2) + outputs
+
+
+def _cost(tokens: int, rate: int) -> int:
+    return math.ceil(tokens * rate / 1_000_000)
+
+
+def reserve(db: Session, job_id: str, token: str, unit_ids: list[str], estimated: int) -> TranslationAttempt | None:
+    job = owns(db, job_id, token)
+    if job is None or job.desired_state != "run":
+        db.rollback()
+        return None
+    cost = _cost(estimated, job.cost_rate_microusd_per_million)
+    if (job.requests_used + 1 > job.max_requests or job.tokens_used + estimated > job.max_tokens or
+            job.cost_used_microusd + cost > job.max_cost_microusd):
+        job.status = "failed"
+        job.error_code = "budget_exhausted"
+        job.lease_token = None
+        db.commit()
+        return None
+    key = json.dumps(unit_ids, separators=(",", ":"))
+    attempts = db.scalars(select(TranslationAttempt).where(TranslationAttempt.job_id == job_id)).all()
+    matching = [x for x in attempts if set(json.loads(x.unit_ids)) & set(unit_ids)]
+    retry_count = 1 + sum(1 for x in matching if x.refresh_generation == job.refresh_generation)
+    attempt_no = 1 + max((x.attempt_number for x in matching if x.unit_ids == key), default=0)
+    if retry_count > job.max_attempts:
+        job.status = "failed"
+        job.error_code = "retry_limit"
+        job.lease_token = None
+        db.commit()
+        return None
+    attempt = TranslationAttempt(job_id=job_id, unit_ids=key, attempt_number=attempt_no,
+        refresh_generation=job.refresh_generation, retry_count=retry_count,
+        status="reserved", reserved_tokens=estimated)
+    db.add(attempt)
+    job.requests_used += 1
+    job.tokens_used += estimated
+    job.cost_used_microusd += cost
+    db.commit()  # The reservation survives a timeout or worker crash.
+    return attempt
+
+
+def _classify(exc: Exception) -> tuple[str, bool]:
+    from fastapi import HTTPException
+    from pydantic import ValidationError
+    if isinstance(exc, SourceChangedError):
+        return "source_changed", False
+    if isinstance(exc, JobConfigurationError):
+        return "job_configuration", False
+    if isinstance(exc, (ValueError, ValidationError)):
+        return "invalid_output", True
+    if isinstance(exc, HTTPException):
+        if exc.status_code == 429:
+            return "rate_limit", True
+        if exc.status_code in (502, 503, 504):
+            return "provider_unavailable", True
+        return "provider_rejected", False
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        return "timeout_or_connection", True
+    return "provider_error", True
+
+
+def fail_attempt(factory: sessionmaker, job_id: str, token: str, attempt_id: str,
+                 exc: Exception, batch_size: int) -> None:
+    from fastapi import HTTPException
+    code, retryable = _classify(exc)
+    if batch_size > 1 and isinstance(exc, HTTPException) and exc.status_code in (400, 413, 422):
+        code, retryable = "batch_incompatible", True
+    with factory() as db:
+        job = owns(db, job_id, token)
+        if job is None:
+            db.rollback()
+            return
+        attempt = db.get(TranslationAttempt, attempt_id)
+        attempt.status = "failed"
+        attempt.error_code = code
+        attempt.finished_at = db_now(db)
+        if code in {"invalid_output", "batch_incompatible"} and batch_size > 1:
+            job.max_batch_units = max(1, batch_size // 2)
+            job.status = "queued"
+        elif retryable and attempt.retry_count < job.max_attempts:
+            delay = min(300, 2 ** min(attempt.retry_count, 8))
+            job.status = "waiting_retry"
+            job.next_attempt_at = db_now(db) + timedelta(seconds=delay)
+        else:
+            job.status = "failed"
+        job.error_code = code
+        job.lease_token = None
+        job.lease_expires_at = None
+        db.commit()
+
+
+def _latest(db: Session, unit_id: str, language: str) -> TranslationRevision | None:
+    return db.scalar(select(TranslationRevision).where(
+        TranslationRevision.unit_id == unit_id, TranslationRevision.target_language == language,
+        TranslationRevision.status == "complete").order_by(TranslationRevision.revision.desc()))
+
+
+def _stale(db: Session, job_id: str, unit_id: str) -> TranslationStaleUnit | None:
+    return db.scalar(select(TranslationStaleUnit).where(
+        TranslationStaleUnit.job_id == job_id, TranslationStaleUnit.unit_id == unit_id,
+        TranslationStaleUnit.resolved_at.is_(None)))
+
+
+def fingerprint(job: TranslationJob, unit: SourceUnit, snapshot: dict) -> str:
+    raw = json.dumps({"source_hash": unit.source_hash, "memory": snapshot,
+        "language": job.target_language, "provider": job.provider, "model": job.model,
+        "prompt": job.prompt_version}, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _plan_unit(db: Session, job: TranslationJob, chapter: Chapter, unit: SourceUnit,
+               text: str, refresh: bool = False):
+    source = text[unit.source_start:unit.source_end]
+    if digest(source) != unit.source_hash:
+        raise SourceChangedError()
+    lines, snapshot, locked = memory_for(db, job.book_id, chapter.ordinal, source,
+                                          job.target_language, safe_context=True)
+    context = "\n".join(lines)
+    if len(context) > MAX_CONTEXT_CHARS:
+        raise JobConfigurationError()
+    fp = fingerprint(job, unit, snapshot)
+    if refresh:
+        fp = hashlib.sha256(f"{fp}:refresh:{job.refresh_generation}".encode()).hexdigest()
+    return source, context, snapshot, locked, fp
+
+
+def _run_for_chapter(db: Session, job: TranslationJob, chapter: Chapter) -> TranslationRun:
+    run = db.scalar(select(TranslationRun).where(TranslationRun.chapter_id == chapter.id,
+        TranslationRun.target_language == job.target_language))
+    if run is None:
+        run = TranslationRun(chapter_id=chapter.id, target_language=job.target_language,
+                             provider=job.provider, model=job.model, status="pending")
+        db.add(run)
+        db.commit()
+    elif (run.provider, run.model) != (job.provider, job.model):
+        raise JobConfigurationError()
+    return run
+
+
+def _finish_step(db: Session, job: TranslationJob) -> None:
+    if job.desired_state == "cancel":
+        job.status = "canceled"
+    elif job.desired_state == "pause":
+        job.status = "paused"
+    else:
+        job.status = "queued"
+    job.lease_token = None
+    job.lease_expires_at = None
+
+
+def process_translation(factory: sessionmaker, job_id: str, token: str, chapter_id: str,
+                        planned: list[tuple[SourceUnit, str, str, dict, list, str]]) -> None:
+    # Adjacent units share a context only when it is identical. This prevents
+    # mixing chapter or temporal memory boundaries in one provider request.
+    first_context = planned[0][2]
+    batch = []
+    chars = len(first_context)
+    for item in planned:
+        if batch and (item[2] != first_context or chars + len(item[1]) > MAX_BATCH_CHARS):
+            break
+        batch.append(item)
+        chars += len(item[1])
+    unit_ids = [item[0].id for item in batch]
+    output_cap = 512 * len(batch)
+    estimated = _estimate(chars, output_cap)
+    with factory() as db:
+        attempt = reserve(db, job_id, token, unit_ids, estimated)
+        if attempt is None:
+            return
+        attempt_id = attempt.id
+        job = db.get(TranslationJob, job_id)
+        provider, model, language = job.provider, job.model, job.target_language
+    try:
+        with heartbeat(factory, job_id, token):
+            result = translate_units([(u.id, source) for u, source, *_ in batch],
+                language, first_context, provider, model, output_cap)
+        if [x.unit_id for x in result.translations] != unit_ids or any(
+                not x.translated_text.strip() for x in result.translations):
+            raise ValueError("Batch output alignment or content is invalid")
+    except Exception as exc:
+        fail_attempt(factory, job_id, token, attempt_id, exc, len(batch))
+        return
+    with factory() as db:
+        job = owns(db, job_id, token)
+        if job is None:
+            db.rollback()  # The stale worker's output is discarded.
+            return
+        attempt = db.get(TranslationAttempt, attempt_id)
+        if job.desired_state != "run":
+            attempt.status = "discarded"
+            attempt.finished_at = db_now(db)
+            _finish_step(db, job)
+            db.commit()
+            return
+        actual = (result.input_tokens or 0) + (result.output_tokens or 0)
+        attempt.actual_tokens = actual if result.input_tokens is not None and result.output_tokens is not None else None
+        attempt.finished_at = db_now(db)
+        attempt.status = "complete"
+        # Reservations are never refunded; excess reported usage is charged.
+        if actual > attempt.reserved_tokens:
+            excess = actual - attempt.reserved_tokens
+            job.tokens_used += excess
+            job.cost_used_microusd += _cost(excess, job.cost_rate_microusd_per_million)
+        over_budget = job.tokens_used > job.max_tokens or job.cost_used_microusd > job.max_cost_microusd
+        run = _run_for_chapter(db, job, db.get(Chapter, chapter_id))
+        invalid = False
+        for item, output in zip(batch, result.translations):
+            unit, _, _, snapshot, locked, fp = item
+            if any(term.translation.casefold() not in output.translated_text.casefold() for term in locked):
+                invalid = True
+                continue
+            prior = _latest(db, unit.id, language)
+            if prior and prior.provider == "human":
+                continue
+            if db.scalar(select(TranslationRevision.id).where(
+                    TranslationRevision.unit_id == unit.id,
+                    TranslationRevision.target_language == language,
+                    TranslationRevision.input_fingerprint == fp)):
+                continue
+            db.add(TranslationRevision(unit_id=unit.id, run_id=run.id, job_id=job.id,
+                target_language=language, revision=(prior.revision + 1 if prior else 1),
+                translated_text=output.translated_text.strip(), source_hash=unit.source_hash,
+                memory_snapshot=json.dumps(snapshot, ensure_ascii=False, sort_keys=True),
+                input_fingerprint=fp, provider=provider, model=model, status="complete"))
+            stale = _stale(db, job.id, unit.id)
+            if stale:
+                stale.resolved_at = db_now(db)
+        run.status = "partial" if invalid else "running"
+        if invalid:
+            attempt.status = "partial"
+            attempt.error_code = "locked_term_missing"
+            job.max_batch_units = max(1, len(batch) // 2)
+        _finish_step(db, job)
+        if over_budget:
+            job.status = "failed"
+            job.error_code = "budget_exhausted"
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()  # Next claim reconciles persisted input fingerprints.
+
+
+def process_recap(factory: sessionmaker, job_id: str, token: str, chapter: Chapter,
+                  units: list[SourceUnit], done_count: int, prior: TranslationProposal | None) -> None:
+    covered = json.loads(prior.payload).get("covered_count", 0) if prior else 0
+    new_units = units[covered:done_count]
+    with factory() as db:
+        job = db.get(TranslationJob, job_id)
+        translated = [(u.id, _latest(db, u.id, job.target_language).translated_text)
+                      for u in new_units]
+    # Bound each recap call; if more units were completed, summarize in steps.
+    segment = translated[:max(1, min(8, len(translated)))]
+    previous_summary = json.loads(prior.payload).get("summary", "") if prior else ""
+    estimated = _estimate(len(previous_summary) + sum(len(x[1]) for x in segment), 1024)
+    with factory() as db:
+        attempt = reserve(db, job_id, token, ["recap:" + u for u, _ in segment], estimated)
+        if attempt is None:
+            return
+        attempt_id = attempt.id
+        job = db.get(TranslationJob, job_id)
+        provider, model = job.provider, job.model
+    try:
+        with heartbeat(factory, job_id, token):
+            result = generate_recap(segment, previous_summary, provider, model)
+    except Exception as exc:
+        fail_attempt(factory, job_id, token, attempt_id, exc, len(segment))
+        return
+    with factory() as db:
+        job = owns(db, job_id, token)
+        if job is None:
+            db.rollback()
+            return
+        attempt = db.get(TranslationAttempt, attempt_id)
+        if job.desired_state != "run":
+            attempt.status = "discarded"
+            attempt.finished_at = db_now(db)
+            _finish_step(db, job)
+            db.commit()
+            return
+        attempt.status = "complete"
+        attempt.finished_at = db_now(db)
+        actual = (result.input_tokens or 0) + (result.output_tokens or 0)
+        attempt.actual_tokens = actual if result.input_tokens is not None and result.output_tokens is not None else None
+        if actual > estimated:
+            job.tokens_used += actual - estimated
+            job.cost_used_microusd += _cost(actual - estimated, job.cost_rate_microusd_per_million)
+        over_budget = job.tokens_used > job.max_tokens or job.cost_used_microusd > job.max_cost_microusd
+        new_covered = covered + len(segment)
+        proposal = TranslationProposal(job_id=job.id, chapter_id=chapter.id, kind="summary",
+            payload=json.dumps({"summary": result.summary[:1000], "covered_count": new_covered,
+                                "previous_summary_id": prior.id if prior else None}, ensure_ascii=False),
+            source_unit_ids=json.dumps(result.source_unit_ids), status="suggested",
+            provider=provider, model=model, prompt_version=job.prompt_version,
+            source_max_chapter=chapter.ordinal, sequence=new_covered)
+        db.add(proposal)
+        for suggestion in result.suggestions:
+            db.add(TranslationProposal(job_id=job.id, chapter_id=chapter.id, kind=suggestion.kind,
+                payload=json.dumps(suggestion.value, ensure_ascii=False),
+                source_unit_ids=json.dumps(suggestion.source_unit_ids), status="suggested",
+                provider=provider, model=model, prompt_version=job.prompt_version,
+                source_max_chapter=chapter.ordinal))
+        _finish_step(db, job)
+        if over_budget:
+            job.status = "failed"
+            job.error_code = "budget_exhausted"
+        db.commit()
+
+
+def process_claim(factory: sessionmaker, job_id: str, token: str) -> None:
+    with factory() as db:
+        job = owns(db, job_id, token)
+        if job is None:
+            db.rollback()
+            return
+        if job.desired_state != "run":
+            _finish_step(db, job)
+            db.commit()
+            return
+        book = db.get(Book, job.book_id)
+        chapters = db.scalars(select(Chapter).where(Chapter.book_id == job.book_id).order_by(Chapter.ordinal)).all()
+        db.commit()
+    try:
+        source = load_job_source(book, job.source_hash)
+        for chapter in chapters:
+            with factory() as db:
+                job = owns(db, job_id, token)
+                if job is None:
+                    db.rollback()
+                    return
+                units = db.scalars(select(SourceUnit).where(SourceUnit.chapter_id == chapter.id)
+                                   .order_by(SourceUnit.ordinal)).all()
+                prior = db.scalar(select(TranslationProposal).where(
+                    TranslationProposal.job_id == job.id, TranslationProposal.chapter_id == chapter.id,
+                    TranslationProposal.kind == "summary", TranslationProposal.status == "suggested"
+                    ).order_by(TranslationProposal.sequence.desc()))
+                covered = json.loads(prior.payload).get("covered_count", 0) if prior else 0
+                planned = []
+                completed = 0
+                for unit in units:
+                    stale = _stale(db, job.id, unit.id)
+                    item = _plan_unit(db, job, chapter, unit, source, bool(stale))
+                    latest = _latest(db, unit.id, job.target_language)
+                    valid = latest and not stale and (latest.provider == "human" or
+                            latest.input_fingerprint is None or latest.input_fingerprint == item[4] or
+                            latest.job_id == job.id and latest.source_hash == unit.source_hash)
+                    if valid:
+                        if planned:
+                            break
+                        completed += 1
+                    else:
+                        planned.append((unit, *item))
+                if covered < completed:
+                    db.commit()
+                    process_recap(factory, job_id, token, chapter, units, completed, prior)
+                    return
+                if planned:
+                    batch = planned[:job.max_batch_units]
+                    _run_for_chapter(db, job, chapter)
+                    db.commit()
+                    process_translation(factory, job_id, token, chapter.id, batch)
+                    return
+                if covered != len(units):
+                    raise JobConfigurationError()
+                run = _run_for_chapter(db, job, chapter)
+                run.status = "complete"
+                db.commit()
+        with factory() as db:
+            job = owns(db, job_id, token)
+            if job is None:
+                db.rollback()
+                return
+            total = db.scalar(select(func.count(SourceUnit.id)).join(Chapter).where(Chapter.book_id == job.book_id)) or 0
+            stale = db.scalar(select(func.count(TranslationStaleUnit.id)).where(
+                TranslationStaleUnit.job_id == job.id, TranslationStaleUnit.resolved_at.is_(None))) or 0
+            if total != job.total_units or stale or job.desired_state != "run":
+                _finish_step(db, job)
+            else:
+                job.status = "completed"
+                job.completed_units = total
+                job.stale_units = 0
+                job.lease_token = None
+                job.lease_expires_at = None
+            db.commit()
+    except Exception as exc:
+        code, retryable = _classify(exc)
+        with factory() as db:
+            job = owns(db, job_id, token)
+            if job:
+                job.status = "failed" if not retryable else "waiting_retry"
+                job.error_code = code
+                job.next_attempt_at = db_now(db) + timedelta(seconds=10) if retryable else None
+                job.lease_token = None
+                job.lease_expires_at = None
+                db.commit()
+            else:
+                db.rollback()
+
+
+def run_once(factory: sessionmaker, owner: str) -> str | None:
+    claimed = claim(factory, owner)
+    if claimed is None:
+        return None
+    process_claim(factory, *claimed)
+    return claimed[0]

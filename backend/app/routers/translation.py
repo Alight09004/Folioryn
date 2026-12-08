@@ -1,5 +1,6 @@
 from typing import Literal
 from datetime import datetime
+import os
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -8,9 +9,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.models import (Chapter, SourceUnit, ChapterSummary, TranslationRun, TranslationRevision,
+from app.models import (Chapter, SourceUnit, ChapterSummary, ChapterSummaryRevision, TranslationRun, TranslationRevision,
                         GlossaryEntry, GlossaryRevision, CharacterFact, CharacterFactRevision)
-from app.services.chapter_translation import materialize, require_book, translate_chapter
+from app.services.chapter_translation import materialize, require_book, translate_chapter, segment, source_text
+from app.services.translation_jobs import mark_stale
 
 router = APIRouter(prefix="/translation/books/{book_id}", tags=["Translation"])
 Approval = Literal["approved", "suggested"]
@@ -24,6 +26,7 @@ class GlossaryWrite(BaseModel):
     locked: bool = False
     approval: Approval = "suggested"
     provenance: str = Field(min_length=1, max_length=255)
+    known_from_chapter: int | None = Field(default=None, ge=1)
 
 
 class GlossaryCorrection(BaseModel):
@@ -31,6 +34,7 @@ class GlossaryCorrection(BaseModel):
     locked: bool
     approval: Approval
     provenance: str = Field(min_length=1, max_length=255)
+    known_from_chapter: int | None = Field(default=None, ge=1)
 
 
 class CharacterWrite(BaseModel):
@@ -42,6 +46,7 @@ class CharacterWrite(BaseModel):
     valid_until: int | None = Field(default=None, ge=1)
     approval: Approval = "suggested"
     provenance: str = Field(min_length=1, max_length=255)
+    known_from_chapter: int | None = Field(default=None, ge=1)
 
 
 class CharacterCorrection(BaseModel):
@@ -49,6 +54,7 @@ class CharacterCorrection(BaseModel):
     valid_until: int | None = Field(default=None, ge=1)
     approval: Approval
     provenance: str = Field(min_length=1, max_length=255)
+    known_from_chapter: int | None = Field(default=None, ge=1)
 
 
 class TranslateRequest(BaseModel):
@@ -158,17 +164,24 @@ def _commit(db):
 
 def _glossary(item):
     return {k: getattr(item, k) for k in ("id", "source_term", "target_language", "translation",
-            "locked", "approval", "provenance", "version")}
+            "locked", "approval", "provenance", "version", "known_from_chapter")}
 
 
 def _fact(item):
     return {k: getattr(item, k) for k in ("id", "character_name", "fact_kind", "fact_key", "fact_value",
-            "valid_from", "valid_until", "approval", "provenance", "version")}
+            "valid_from", "valid_until", "approval", "provenance", "version", "known_from_chapter")}
 
 
 @router.get("/chapters", response_model=list[ChapterOut])
 def chapters(book_id: str, db: Session = Depends(get_db)):
-    chapters = materialize(db, book_id)
+    book = require_book(db, book_id)
+    chapters = db.scalars(select(Chapter).where(Chapter.book_id == book_id).order_by(Chapter.ordinal)).all()
+    if not chapters:
+        db.rollback()
+        return [{"id": chapter.id, "ordinal": chapter.ordinal, "title": chapter.title,
+                 "source_start": chapter.source_start, "source_end": chapter.source_end,
+                 "unit_count": len(units), "translations": []}
+                for chapter, units in segment(source_text(book), book_id)]
     result = []
     for chapter in chapters:
         total = db.scalar(select(func.count(SourceUnit.id)).where(SourceUnit.chapter_id == chapter.id))
@@ -181,8 +194,15 @@ def chapters(book_id: str, db: Session = Depends(get_db)):
     return result
 
 
+@router.post("/chapters/materialize", response_model=list[ChapterOut])
+def materialize_chapters(book_id: str, db: Session = Depends(get_db)):
+    materialize(db, book_id)
+    return chapters(book_id, db)
+
+
 @router.put("/chapters/{chapter_id}/summary", response_model=SummaryOut)
 def upsert_summary(book_id: str, chapter_id: str, body: SummaryWrite, db: Session = Depends(get_db)):
+    materialize(db, book_id)
     require_book(db, book_id)
     chapter = db.get(Chapter, chapter_id)
     if chapter is None or chapter.book_id != book_id:
@@ -196,6 +216,10 @@ def upsert_summary(book_id: str, chapter_id: str, body: SummaryWrite, db: Sessio
         item.version += 1
         for key, value in body.model_dump().items():
             setattr(item, key, value)
+    db.flush()
+    db.add(ChapterSummaryRevision(summary_id=item.id, version=item.version, summary=item.summary,
+                                  approval=item.approval, provenance=item.provenance))
+    mark_stale(db, book_id, body.target_language, chapter.ordinal + 1, "summary_changed", False)
     _commit(db)
     return {"id": item.id, "chapter_id": chapter_id, "target_language": item.target_language,
             "summary": item.summary, "approval": item.approval, "provenance": item.provenance,
@@ -220,7 +244,10 @@ def create_glossary(book_id: str, body: GlossaryWrite, db: Session = Depends(get
     db.add(item)
     db.flush()
     db.add(GlossaryRevision(entry_id=item.id, version=1, translation=item.translation,
-                            locked=item.locked, approval=item.approval, provenance=item.provenance))
+                            locked=item.locked, approval=item.approval, provenance=item.provenance,
+                            known_from_chapter=item.known_from_chapter))
+    if item.approval == "approved":
+        mark_stale(db, book_id, item.target_language, item.known_from_chapter or 1, "glossary_changed", False)
     _commit(db)
     return _glossary(item)
 
@@ -238,10 +265,12 @@ def correct_glossary(book_id: str, entry_id: str, body: GlossaryCorrection, db: 
     if item is None or item.book_id != book_id:
         raise HTTPException(404, "Glossary entry not found")
     item.version += 1
-    for key, value in body.model_dump().items():
+    for key, value in body.model_dump(exclude_unset=True).items():
         setattr(item, key, value)
     db.add(GlossaryRevision(entry_id=item.id, version=item.version, translation=item.translation,
-                            locked=item.locked, approval=item.approval, provenance=item.provenance))
+                            locked=item.locked, approval=item.approval, provenance=item.provenance,
+                            known_from_chapter=item.known_from_chapter))
+    mark_stale(db, book_id, item.target_language, item.known_from_chapter or 1, "glossary_changed", False)
     _commit(db)
     return _glossary(item)
 
@@ -266,7 +295,10 @@ def create_character(book_id: str, body: CharacterWrite, db: Session = Depends(g
     db.add(item)
     db.flush()
     db.add(CharacterFactRevision(fact_id=item.id, version=1, fact_value=item.fact_value,
-                                 valid_until=item.valid_until, approval=item.approval, provenance=item.provenance))
+                                 valid_until=item.valid_until, approval=item.approval, provenance=item.provenance,
+                                 known_from_chapter=item.known_from_chapter))
+    if item.approval == "approved":
+        mark_stale(db, book_id, None, item.known_from_chapter or item.valid_from, "character_changed", False)
     _commit(db)
     return _fact(item)
 
@@ -286,10 +318,12 @@ def correct_character(book_id: str, fact_id: str, body: CharacterCorrection, db:
     if body.valid_until is not None and body.valid_until < item.valid_from:
         raise HTTPException(422, "valid_until precedes valid_from")
     item.version += 1
-    for key, value in body.model_dump().items():
+    for key, value in body.model_dump(exclude_unset=True).items():
         setattr(item, key, value)
     db.add(CharacterFactRevision(fact_id=item.id, version=item.version, fact_value=item.fact_value,
-                                 valid_until=item.valid_until, approval=item.approval, provenance=item.provenance))
+                                 valid_until=item.valid_until, approval=item.approval, provenance=item.provenance,
+                                 known_from_chapter=item.known_from_chapter))
+    mark_stale(db, book_id, None, item.known_from_chapter or item.valid_from, "character_changed", False)
     _commit(db)
     return _fact(item)
 
@@ -307,6 +341,9 @@ def character_revisions(book_id: str, fact_id: str, db: Session = Depends(get_db
 
 @router.post("/chapters/{chapter_id}/translate", response_model=TranslationProgress)
 def translate(book_id: str, chapter_id: str, body: TranslateRequest, db: Session = Depends(get_db)):
+    if os.getenv("PHASE_C_PRIVATE_ENABLED") == "1":
+        raise HTTPException(409, "Use a book translation job while the Phase C worker is enabled")
+    materialize(db, book_id)
     return translate_chapter(db, book_id, chapter_id, body.target_language, body.max_units)
 
 
@@ -348,6 +385,7 @@ def correct_translation(book_id: str, chapter_id: str, unit_id: str, body: Trans
     if not revision.translated_text:
         raise HTTPException(422, "Translation cannot be blank")
     db.add(revision)
+    mark_stale(db, book_id, body.target_language, chapter.ordinal, "human_translation_corrected", False)
     _commit(db)
     return {"id": revision.id, "unit_id": unit_id, "revision": revision.revision,
             "translated_text": revision.translated_text, "provider": "human"}

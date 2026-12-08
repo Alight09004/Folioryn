@@ -1,5 +1,3 @@
-"""Synchronous, bounded chapter translation. Called from FastAPI's worker pool."""
-
 import hashlib
 import json
 import os
@@ -10,7 +8,7 @@ from fastapi import HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.models import (Book, Chapter, SourceUnit, ChapterSummary, TranslationRun, TranslationRevision,
+from app.models import (Book, Chapter, SourceUnit, ChapterSummary, TranslationRun, TranslationRevision, TranslationProposal,
                         GlossaryEntry, GlossaryRevision, CharacterFact, CharacterFactRevision)
 from app.services.storage import download_file
 from app.services.translation import translate_text
@@ -102,13 +100,17 @@ def materialize(db: Session, book_id: str) -> list[Chapter]:
     return [chapter for chapter, _ in expected]
 
 
-def memory_for(db: Session, book_id: str, chapter_ordinal: int, source: str, language: str):
+def memory_for(db: Session, book_id: str, chapter_ordinal: int, source: str, language: str,
+               safe_context: bool = False):
     terms = db.scalars(select(GlossaryEntry).where(GlossaryEntry.book_id == book_id,
                     GlossaryEntry.target_language == language, GlossaryEntry.approval == "approved")).all()
-    terms = [t for t in terms if t.source_term.casefold() in source.casefold()]
+    terms = [t for t in terms if t.source_term.casefold() in source.casefold() and
+             (not safe_context or t.known_from_chapter is not None and t.known_from_chapter <= chapter_ordinal)]
     facts = db.scalars(select(CharacterFact).where(CharacterFact.book_id == book_id,
                     CharacterFact.approval == "approved", CharacterFact.valid_from <= chapter_ordinal,
                     (CharacterFact.valid_until.is_(None) | (CharacterFact.valid_until >= chapter_ordinal)))).all()
+    if safe_context:
+        facts = [f for f in facts if f.known_from_chapter is not None and f.known_from_chapter <= chapter_ordinal]
     # The latest approved temporal rule wins for the same named fact.
     selected = {}
     source_folded = source.casefold()
@@ -132,6 +134,17 @@ def memory_for(db: Session, book_id: str, chapter_ordinal: int, source: str, lan
                 lines.append("PREVIOUS CHAPTER SUMMARY: " + summary.summary[:1000])
                 snapshot["chapter_summary"] = {summary.id: {"version": summary.version,
                                                              "text": summary.summary[:1000]}}
+            elif safe_context:
+                proposal = db.scalar(select(TranslationProposal).where(
+                    TranslationProposal.chapter_id == previous_chapter.id,
+                    TranslationProposal.kind == "summary",
+                    TranslationProposal.source_max_chapter <= chapter_ordinal - 1,
+                    TranslationProposal.status == "suggested").order_by(TranslationProposal.sequence.desc()))
+                if proposal:
+                    recap = json.loads(proposal.payload).get("summary", "")[:1000]
+                    lines.append("UNAPPROVED WORKING RECAP (verify against source): " + recap)
+                    snapshot["working_recap"] = {proposal.id: {"text": recap,
+                        "source_unit_ids": json.loads(proposal.source_unit_ids)}}
     return lines, snapshot, [t for t in terms if t.locked]
 
 

@@ -1,0 +1,12 @@
+{
+  "chapters": 3,
+  "recurring_entities": ["Mara", "Ilya", "silver gate", "Larkhaven"],
+  "ambiguous_dialogue": "He knows",
+  "address_rules": [
+    {"value": "Warden", "valid_from": 1, "valid_until": 1},
+    {"value": "Captain", "valid_from": 2}
+  ],
+  "pronoun_discovery_chapter": 2,
+  "future_revelation_chapter": 3,
+  "future_revelation": "bridge concealed a future escape route"
+}
