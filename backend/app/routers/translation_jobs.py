@@ -170,7 +170,14 @@ def get_job(job_id: str, db: Session = Depends(get_db)):
 def job_translations(job_id: str, offset: int = Query(default=0, ge=0),
                      limit: int = Query(default=50, ge=1, le=100), db: Session = Depends(get_db)):
     job = _job(db, job_id)
-    pairs = db.execute(select(SourceUnit, Chapter).join(Chapter).where(Chapter.book_id == job.book_id)
+    from app.models import Book, SourceVersion
+    book = db.get(Book, job.book_id)
+    version = db.scalar(select(SourceVersion.canonical_version).where(
+        SourceVersion.book_id == job.book_id, SourceVersion.normalized_sha256 == job.source_hash))
+    version = version or book.canonical_version
+    pairs = db.execute(select(SourceUnit, Chapter).join(Chapter).where(
+        Chapter.book_id == job.book_id, Chapter.canonical_version == version,
+        SourceUnit.translate_default.is_(True))
         .order_by(Chapter.ordinal, SourceUnit.ordinal).offset(offset).limit(limit)).all()
     items = []
     for unit, chapter in pairs:

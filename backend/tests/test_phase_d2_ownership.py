@@ -46,7 +46,7 @@ def workspace(monkeypatch, tmp_path):
         with TestClient(app) as alice, TestClient(app) as bob:
             for client, name in ((alice, "alice"), (bob, "bob")):
                 response = client.post("/auth/register", json={
-                    "email": f"{name}@example.test", "password": "a long test password 123"},
+                    "email": f"{name}@example.test", "password": "A long test password! 123"},
                     headers=MUTATION)
                 assert response.status_code == 201, response.text
                 assert response.json()["library_count"] == 0
@@ -112,8 +112,9 @@ def test_job_ids_and_ownerless_vectors_are_quarantined(workspace, monkeypatch):
         db.add(Book(id=str(uuid.uuid4()), filename="orphan.txt", status="ready"))
         db.commit()
 
-    def fake_search(*, question, book_id, limit, owner_id):
+    def fake_search(*, question, book_id, limit, owner_id, version_scopes):
         assert owner_id == owner
+        assert book_id is None and version_scopes == {}
         return [{"book_id": book_id or "missing", "filename": "orphan.txt",
                  "chapter": 1, "chunk_index": 0, "text": "hidden", "score": 0.9}]
 
@@ -252,3 +253,12 @@ def test_source_citation_requires_owned_book(workspace, monkeypatch):
     assert bob.get(path).status_code == 404
     response = alice.get(path)
     assert response.status_code == 200 and response.json()["text"] == "Mara waited."
+
+
+def test_register_password_policy(workspace):
+    alice, _, _, _ = workspace
+    for weak in ("Ab!1234", "lowercase!123", "NoSymbol123"):
+        resp = alice.post("/auth/register", json={"email": "policy@example.test", "password": weak}, headers=MUTATION)
+        assert resp.status_code == 422, f"Expected 422 for {weak}, got {resp.status_code}"
+    ok = alice.post("/auth/register", json={"email": "policy@example.test", "password": "Valid!99"}, headers=MUTATION)
+    assert ok.status_code == 201, ok.text

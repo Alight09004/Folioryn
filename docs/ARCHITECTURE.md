@@ -31,3 +31,15 @@ Migrations additive `0009_translation_reliability` và `0010_translation_style` 
 ## Ranh giới hiện tại
 
 Đây là private development MVP. Authentication chưa có email verification/account recovery/rate limiting; chưa có public deployment gate. PDF reading order và chất lượng OCR là giới hạn extraction. Qdrant embedded phù hợp dev, không phải bằng chứng tải đồng thời lớn. API và worker đồng bộ qua DB, không Redis/Celery. Quality evaluation thực với nhiều chương và reviewer người vẫn cần làm.
+
+## Document structure and immutable source candidates (development)
+
+PDF page checkpoints remain the extraction authority. `document_structure.py` validates PDF outline destinations against visible headings, then tries a uniquely mapped text table of contents or conservative visible chapter headings. It records confidence and warnings. Paragraph geometry is a hint; no synthetic bounding boxes are derived from character offsets. Physical PDF pages remain distinct from printed labels. Front matter, contents, main text, back matter, cover OCR and page labels remain in canonical text, with a separate default translation-inclusion flag.
+
+`source_reprocessing.py` builds an immutable candidate from SHA-verified original and page artifacts, creates version-scoped Chapter, SourceUnit, DocumentBlock and RetrievalChunk rows, and indexes candidate vectors under deterministic IDs. `source_reprocess_jobs` use PostgreSQL leases and fencing. A candidate does not change the active Book pointer. Owner-authorized activation requires a ready candidate, verified vectors, expected active version, no conflicting jobs or chapter-scoped approved memory, and complete row counts. The pointer switch is transactional; prior source versions and revisions remain historical. Existing jobs with an incompatible source version cannot commit into the new active source.
+
+Normal search and RAG filter Qdrant to each book's active canonical version. Historical owner citations can resolve an exact persisted source span, but the API reports character-span precision rather than fabricated PDF coordinates. Candidate indexing failure leaves the active source usable. Reprocessing presently supports PDF with complete page checkpoints only; EPUB/TXT/DOCX and legacy books remain on their prior canonical path. Migration 0011 adds source versions and reprocess jobs; 0012 adds optional embedded PDF title/author claims. Both are applied only on verified Neon Dev, not Primary.
+
+Migration 0013 adds `translation_jobs.source_version` and backfills only unambiguous historic jobs. The text digest is still checked, but a structure-only source switch is now fenced by version as well. No source candidate is automatically activated when indexing finishes.
+
+The structure algorithm identifier is `d1-structure-v2` for new PDF canonical sources; this version records outline depth in chapter provenance. Previously ingested v1 content retains its original version and IDs. A hierarchy level is evidence from a validated PDF bookmark, not proof of author intent.

@@ -1,5 +1,3 @@
-"""Private development ingestion API; D2 must add authentication and ownership."""
-
 import hashlib
 import json
 import os
@@ -15,11 +13,12 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.auth import owner_id, owned_book
-from app.models import Book, Chapter, DocumentBlock, IngestionJob, SourceUnit, ExtractionRun, ExtractionPage
+from app.models import (Book, Chapter, DocumentBlock, IngestionJob, SourceUnit,
+                        ExtractionRun, ExtractionPage, SourceVersion, SourceReprocessJob, RetrievalChunk)
 from app.services.parsers.base import ExtractionError, sniff
 from app.services.ingestion_jobs import retry_ocr_required
 from app.services.source_access import chapter_text, unit_text
-from app.services.storage import object_sha256, upload_stream
+from app.services.storage import object_sha256, upload_stream, download_range
 
 
 def private_development_only():
@@ -79,6 +78,213 @@ class SourcePassageOut(BaseModel):
     ordinal: int
     text: str
     locator: dict | None
+    canonical_version: str | None = None
+
+
+class ExactSourceOut(BaseModel):
+    book_id: str
+    chapter_id: str
+    canonical_version: str
+    source_start: int
+    source_end: int
+    text: str
+    locator: dict | None
+    location_precision: str
+
+
+@router.get("/books/{book_id}/source-span", response_model=ExactSourceOut)
+def exact_source_span(book_id: str, canonical_version: str = Query(min_length=64, max_length=64),
+                      start: int = Query(ge=0), end: int = Query(gt=0),
+                      db: Session = Depends(get_db)):
+    from app.services.citation_provenance import locator_from_blocks
+    book = owned_book(db, book_id)
+    if end <= start or end - start > 3000:
+        raise HTTPException(422, "Source passage range is invalid")
+    version = db.scalar(select(SourceVersion).where(SourceVersion.book_id == book_id,
+        SourceVersion.canonical_version == canonical_version,
+        SourceVersion.owner_id == book.owner_id))
+    if not version or version.status not in {"active", "historical"}:
+        raise HTTPException(404, "Source version not found")
+    chunk = db.scalar(select(RetrievalChunk).where(RetrievalChunk.book_id == book_id,
+        RetrievalChunk.canonical_version == canonical_version,
+        RetrievalChunk.source_start == start, RetrievalChunk.source_end == end))
+    if not chunk:
+        raise HTTPException(404, "Indexed source passage not found")
+    blocks = db.scalars(select(DocumentBlock).where(DocumentBlock.book_id == book_id,
+        DocumentBlock.canonical_version == canonical_version,
+        DocumentBlock.source_start < end, DocumentBlock.source_end > start)
+        .order_by(DocumentBlock.ordinal)).all()
+    if not blocks:
+        raise HTTPException(409, "Source passage provenance is missing")
+    first, last = blocks[0], blocks[-1]
+    raw = download_range(version.normalized_storage_key, first.source_byte_start, last.source_byte_end)
+    decoded = raw.decode("utf-8")
+    passage = decoded[start - first.source_start:end - first.source_start]
+    if hashlib.sha256(passage.encode("utf-8")).hexdigest() != chunk.source_hash:
+        raise HTTPException(409, "Stored source passage changed")
+    locator = locator_from_blocks(blocks, start, end,
+        json.loads(chunk.locator_json).get("source"))
+    return {"book_id": book_id, "chapter_id": chunk.chapter_id,
+            "canonical_version": canonical_version, "source_start": start,
+            "source_end": end, "text": passage, "locator": locator,
+            "location_precision": "source_span"}
+
+
+class SourceVersionOut(BaseModel):
+    id: str
+    canonical_version: str
+    status: str
+    structure_version: str
+    chapter_count: int
+    unit_count: int
+    chunk_count: int
+    warnings: list[str]
+    comparison: dict
+
+
+class ReprocessOut(BaseModel):
+    id: str
+    book_id: str
+    status: str
+    stage: str
+    version_id: str | None
+    error_code: str | None
+
+
+class ActivateSource(BaseModel):
+    expected_active_version: str = Field(min_length=64, max_length=64)
+
+
+def _version_out(version: SourceVersion) -> dict:
+    return {"id": version.id, "canonical_version": version.canonical_version,
+            "status": version.status, "structure_version": version.structure_version,
+            "chapter_count": version.chapter_count, "unit_count": version.unit_count,
+            "chunk_count": version.chunk_count, "warnings": json.loads(version.warnings_json),
+            "comparison": json.loads(version.comparison_json)}
+
+
+def _reprocess_out(job: SourceReprocessJob) -> dict:
+    return {name: getattr(job, name) for name in
+            ("id", "book_id", "status", "stage", "version_id", "error_code")}
+
+
+@router.post("/books/{book_id}/reprocess", status_code=202, response_model=ReprocessOut)
+def reprocess_source(book_id: str, db: Session = Depends(get_db)):
+    book = owned_book(db, book_id)
+    if book.status != "ready" or book.source_format != "pdf" or not book.original_sha256:
+        raise HTTPException(409, "A ready PDF with its private original is required")
+    existing = db.scalar(select(SourceReprocessJob).where(
+        SourceReprocessJob.book_id == book_id,
+        SourceReprocessJob.status.in_(("queued", "running"))).limit(1))
+    if existing:
+        return _reprocess_out(existing)
+    job = SourceReprocessJob(id=str(uuid.uuid4()), book_id=book_id,
+        owner_id=book.owner_id, original_sha256=book.original_sha256,
+        status="queued", stage="prepare", attempts=0)
+    db.add(job)
+    db.commit()
+    return _reprocess_out(job)
+
+
+@router.get("/books/{book_id}/reprocess/{job_id}", response_model=ReprocessOut)
+def reprocess_status(book_id: str, job_id: str, db: Session = Depends(get_db)):
+    owned_book(db, book_id)
+    job = db.get(SourceReprocessJob, job_id)
+    if not job or job.book_id != book_id:
+        raise HTTPException(404, "Reprocessing job not found")
+    return _reprocess_out(job)
+
+
+@router.post("/books/{book_id}/reprocess/{job_id}/retry", response_model=ReprocessOut)
+def retry_reprocessing(book_id: str, job_id: str, db: Session = Depends(get_db)):
+    book = owned_book(db, book_id)
+    job = db.scalar(select(SourceReprocessJob).where(SourceReprocessJob.id == job_id,
+        SourceReprocessJob.book_id == book_id, SourceReprocessJob.owner_id == book.owner_id)
+        .with_for_update())
+    if not job or job.status != "failed":
+        raise HTTPException(409, "Reprocessing job is not retryable")
+    if job.error_code in {"source_mismatch", "needs_review", "unsupported_format", "incomplete_document"}:
+        raise HTTPException(409, "Resolve the source issue before retrying")
+    job.attempts = 0
+    job.error_code = None
+    job.status = "queued"
+    db.commit()
+    return _reprocess_out(job)
+
+
+@router.post("/books/{book_id}/reprocess/{job_id}/cancel", response_model=ReprocessOut)
+def cancel_reprocessing(book_id: str, job_id: str, db: Session = Depends(get_db)):
+    book = owned_book(db, book_id)
+    job = db.scalar(select(SourceReprocessJob).where(SourceReprocessJob.id == job_id,
+        SourceReprocessJob.book_id == book_id, SourceReprocessJob.owner_id == book.owner_id)
+        .with_for_update())
+    if not job or job.status not in {"queued", "running", "needs_review"}:
+        raise HTTPException(409, "Reprocessing job cannot be canceled")
+    job.cancel_requested = 1
+    if job.status != "running":
+        job.status = "canceled"
+    db.commit()
+    return _reprocess_out(job)
+
+
+@router.get("/books/{book_id}/source-versions", response_model=list[SourceVersionOut])
+def source_versions(book_id: str, db: Session = Depends(get_db)):
+    owned_book(db, book_id)
+    rows = db.scalars(select(SourceVersion).where(SourceVersion.book_id == book_id)
+        .order_by(SourceVersion.created_at, SourceVersion.id)).all()
+    return [_version_out(row) for row in rows]
+
+
+@router.post("/books/{book_id}/source-versions/{version_id}/accept-review", response_model=SourceVersionOut)
+def accept_source_review(book_id: str, version_id: str, body: ReviewDecision,
+                         db: Session = Depends(get_db)):
+    book = owned_book(db, book_id)
+    version = db.scalar(select(SourceVersion).where(SourceVersion.id == version_id,
+        SourceVersion.book_id == book_id, SourceVersion.owner_id == book.owner_id)
+        .with_for_update())
+    if not version or version.status != "needs_review":
+        raise HTTPException(404, "Reviewable source version not found")
+    if version.original_sha256 != book.original_sha256:
+        raise HTTPException(409, "Original source identity changed")
+    job = db.scalar(select(SourceReprocessJob).where(
+        SourceReprocessJob.version_id == version_id).order_by(SourceReprocessJob.created_at.desc())
+        .with_for_update().limit(1))
+    if not job or job.status != "needs_review":
+        raise HTTPException(409, "Source is not awaiting review")
+    comparison = json.loads(version.comparison_json)
+    comparison["review_reason"] = body.reason[:200]
+    version.comparison_json = json.dumps(comparison)
+    version.status = "prepared"
+    job.stage, job.status = "index", "queued"
+    job.attempts = 0
+    db.commit()
+    return _version_out(version)
+
+
+@router.post("/books/{book_id}/source-versions/{version_id}/activate", response_model=SourceVersionOut)
+def activate_source_version(book_id: str, version_id: str, body: ActivateSource,
+                            db: Session = Depends(get_db)):
+    from app.services.ingestion_index import verify_ids
+    from app.services.source_reprocessing import activate
+    book = owned_book(db, book_id)
+    version = db.scalar(select(SourceVersion).where(SourceVersion.id == version_id,
+        SourceVersion.book_id == book_id, SourceVersion.owner_id == book.owner_id))
+    if not version or version.status != "ready":
+        raise HTTPException(404, "Ready source candidate not found")
+    ids = db.scalars(select(RetrievalChunk.id).where(RetrievalChunk.book_id == book_id,
+        RetrievalChunk.canonical_version == version.canonical_version)
+        .order_by(RetrievalChunk.ordinal)).all()
+    if len(ids) != version.chunk_count:
+        raise HTTPException(409, "Candidate index is incomplete")
+    owner = book.owner_id
+    db.rollback()  # Qdrant verification must not hold a PostgreSQL lock.
+    try:
+        for start in range(0, len(ids), 64):
+            verify_ids(ids[start:start + 64])
+    except Exception as exc:
+        raise HTTPException(409, "Candidate index could not be verified") from exc
+    return _version_out(activate(db, book_id, version_id, owner,
+                                 body.expected_active_version))
 
 
 def _out(job: IngestionJob) -> dict:
@@ -264,6 +470,8 @@ def source(book_id: str, chapter_id: str, offset: int = Query(default=0, ge=0),
     chapter = db.get(Chapter, chapter_id)
     if not book or not chapter or chapter.book_id != book_id:
         raise HTTPException(404, "Chapter not found")
+    if chapter.canonical_version != book.canonical_version:
+        raise HTTPException(404, "Chapter is not in the active source")
     if book.status != "ready":
         raise HTTPException(409, "Book is not ready")
     text = chapter_text(book, chapter)
@@ -293,10 +501,12 @@ def source_passage(book_id: str, unit_id: str, db: Session = Depends(get_db)):
     chapter = db.get(Chapter, unit.chapter_id) if unit else None
     if chapter is None or chapter.book_id != book_id:
         raise HTTPException(404, "Source passage not found")
+    # Historical unit IDs remain resolvable to their immutable source, but
+    # the response must explicitly identify which version produced them.
     from app.services.citation_provenance import locator_for_span
     locator = locator_for_span(db, book_id, unit.canonical_version,
         unit.source_start, unit.source_end,
         json.loads(unit.source_locator) if unit.source_locator else None)
     return {"book_id": book_id, "chapter_id": chapter.id, "unit_id": unit.id,
             "ordinal": unit.ordinal, "text": unit_text(book, chapter, unit),
-            "locator": locator}
+            "locator": locator, "canonical_version": unit.canonical_version}

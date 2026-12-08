@@ -37,7 +37,14 @@ def _canonical_chapter(key: str, version: str, byte_start: int, byte_end: int, e
 
 def chapter_text(book: Book, chapter: Chapter) -> str:
     if book.normalized_storage_key and chapter.source_byte_start is not None and chapter.source_byte_end is not None:
-        return _canonical_chapter(book.normalized_storage_key, book.canonical_version or "",
+        key = book.normalized_storage_key
+        if chapter.canonical_version and chapter.canonical_version != book.canonical_version:
+            # Immutable canonical object keys retain historical citation text.
+            prefix, marker, suffix = key.partition("/canonical/")
+            if not marker or "/" not in suffix:
+                raise HTTPException(409, "Historical source artifact is unavailable")
+            key = f"{prefix}/canonical/{chapter.canonical_version}/source.txt"
+        return _canonical_chapter(key, chapter.canonical_version or "",
             chapter.source_byte_start, chapter.source_byte_end, chapter.source_hash)
     text = full_text(book)[chapter.source_start:chapter.source_end]
     if hashlib.sha256(text.encode("utf-8")).hexdigest() != chapter.source_hash:

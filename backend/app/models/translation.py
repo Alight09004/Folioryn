@@ -13,7 +13,8 @@ def new_id() -> str:
 
 class Chapter(Base):
     __tablename__ = "chapters"
-    __table_args__ = (UniqueConstraint("book_id", "ordinal"),)
+    __table_args__ = (UniqueConstraint("book_id", "canonical_version", "ordinal",
+                                      name="uq_chapters_book_version_ordinal"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     book_id: Mapped[str] = mapped_column(ForeignKey("books.id"), nullable=False, index=True)
@@ -25,6 +26,9 @@ class Chapter(Base):
     source_byte_start: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     source_byte_end: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     canonical_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    document_role: Mapped[str] = mapped_column(String(30), nullable=False, default="main", server_default="main")
+    structure_confidence: Mapped[str] = mapped_column(String(20), nullable=False, default="unverified", server_default="unverified")
+    translate_default: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
     source_locator: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
@@ -41,6 +45,8 @@ class SourceUnit(Base):
     source_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     canonical_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
     source_locator: Mapped[str | None] = mapped_column(Text, nullable=True)
+    document_role: Mapped[str] = mapped_column(String(30), nullable=False, default="main", server_default="main")
+    translate_default: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
 
 
 class ChapterSummary(Base):
@@ -179,6 +185,7 @@ class TranslationJob(Base):
     model: Mapped[str] = mapped_column(String(120), nullable=False)
     prompt_version: Mapped[str] = mapped_column(String(40), nullable=False)
     source_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_version: Mapped[str | None] = mapped_column(String(64), index=True)
     request_key: Mapped[str] = mapped_column(String(120), nullable=False, unique=True)
     status: Mapped[str] = mapped_column(String(24), nullable=False)
     desired_state: Mapped[str] = mapped_column(String(24), nullable=False, default="run")

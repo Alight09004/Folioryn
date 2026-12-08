@@ -330,6 +330,9 @@ def test_page_checkpoint_resume_and_owner_guard(tmp_path, monkeypatch):
         def close(self):
             pass
     monkeypatch.setattr(ocr_pdf, "open_documents", lambda _: (FakeDocument(), FakeDocument()))
+    from app.services import document_structure
+    monkeypatch.setattr(document_structure, "pdf_outline", lambda _: ([], []))
+    monkeypatch.setattr(document_structure, "pdf_paragraph_breaks", lambda _: {})
     objects = {}
     monkeypatch.setattr(ingestion_jobs, "upload_stream", lambda stream, key, _, digest: objects.setdefault(key, stream.read()))
     monkeypatch.setattr(ingestion_jobs, "object_sha256", lambda key: hashlib.sha256(objects[key]).hexdigest())

@@ -102,3 +102,47 @@ class RetrievalChunk(Base):
     source_end: Mapped[int] = mapped_column(Integer, nullable=False)
     source_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     locator_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+
+
+class SourceVersion(Base):
+    """Immutable source artifact metadata; Book.canonical_version selects the active one."""
+    __tablename__ = "source_versions"
+    __table_args__ = (UniqueConstraint("book_id", "canonical_version"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    book_id: Mapped[str] = mapped_column(ForeignKey("books.id"), nullable=False, index=True)
+    owner_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), index=True)
+    canonical_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    original_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    normalized_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    normalized_storage_key: Mapped[str] = mapped_column(String(1024), nullable=False)
+    source_language: Mapped[str | None] = mapped_column(String(40))
+    detected_title: Mapped[str | None] = mapped_column(String(255))
+    detected_author: Mapped[str | None] = mapped_column(String(255))
+    manifest_storage_key: Mapped[str | None] = mapped_column(String(1024))
+    structure_version: Mapped[str] = mapped_column(String(60), nullable=False)
+    settings_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    chapter_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    unit_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    chunk_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    warnings_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    comparison_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class SourceReprocessJob(Base):
+    __tablename__ = "source_reprocess_jobs"
+    __table_args__ = (Index("ix_source_reprocess_claim", "status", "lease_expires_at"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    book_id: Mapped[str] = mapped_column(ForeignKey("books.id"), nullable=False, index=True)
+    owner_id: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
+    original_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="queued")
+    stage: Mapped[str] = mapped_column(String(24), nullable=False, default="prepare")
+    lease_token: Mapped[str | None] = mapped_column(String(36))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cancel_requested: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    version_id: Mapped[str | None] = mapped_column(ForeignKey("source_versions.id"))
+    error_code: Mapped[str | None] = mapped_column(String(60))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())

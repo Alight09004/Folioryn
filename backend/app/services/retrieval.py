@@ -158,6 +158,8 @@ def search_book(
     book_id: str | None = None,
     limit: int = 5,
     owner_id: str | None = None,
+    canonical_version: str | None = None,
+    version_scopes: dict[str, str | None] | None = None,
 ) -> list[dict]:
     client = get_qdrant_client()
     collections = [name for name in (COLLECTION, LEGACY_COLLECTION) if client.collection_exists(name)]
@@ -171,6 +173,21 @@ def search_book(
         conditions.append(models.FieldCondition(key="owner_id", match=models.MatchValue(value=owner_id)))
     if book_id:
         conditions.append(models.FieldCondition(key="book_id", match=models.MatchValue(value=book_id)))
+    if canonical_version:
+        conditions.append(models.FieldCondition(key="canonical_version",
+            match=models.MatchValue(value=canonical_version)))
+    if version_scopes is not None:
+        scopes = []
+        for scoped_book, scoped_version in version_scopes.items():
+            pair = [models.FieldCondition(key="book_id",
+                match=models.MatchValue(value=scoped_book))]
+            pair.append(models.FieldCondition(key="canonical_version",
+                match=models.MatchValue(value=scoped_version)) if scoped_version else
+                models.IsEmptyCondition(is_empty=models.PayloadField(key="canonical_version")))
+            scopes.append(models.Filter(must=pair))
+        if not scopes:
+            return []
+        conditions.append(models.Filter(should=scopes))
     query_filter = models.Filter(must=conditions) if conditions else None
     results = []
     seen = set()

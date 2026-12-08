@@ -99,6 +99,9 @@ def ask_question(request: AskRequest, db: Session = Depends(get_db)):
     owner = owner_id(db)
     if owner:
         args["owner_id"] = owner
+    book = db.get(Book, request.book_id)
+    if book.canonical_version:
+        args["canonical_version"] = book.canonical_version
     result = ask_book(**args)
     from app.services.citation_provenance import locator_for_span
     for citation in result.get("citations", []):

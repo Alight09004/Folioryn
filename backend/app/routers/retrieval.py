@@ -3,6 +3,7 @@ import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, UploadFile, File, HTTPException, Query, Depends
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.auth import owner_id, owned_book
@@ -111,11 +112,20 @@ def search(
 
     owner = owner_id(db)
     args = {"question": q, "book_id": book_id, "limit": limit}
+    if book_id:
+        active_book = db.get(Book, book_id)
+        if active_book.canonical_version:
+            args["canonical_version"] = active_book.canonical_version
     if owner:
         args["owner_id"] = owner
+    if not book_id:
+        books = db.scalars(select(Book).where(Book.owner_id == owner,
+            Book.status == "ready").limit(100)).all()
+        args["version_scopes"] = {item.id: item.canonical_version for item in books}
     results = search_book(**args)
     if not book_id:
-        results = [item for item in results if item.get("book_id") and is_readable(db, item["book_id"])]
+        results = [item for item in results if item.get("book_id") and is_readable(db, item["book_id"])
+                   and item.get("canonical_version") == db.get(Book, item["book_id"]).canonical_version]
     for item in results:
         item["source_locator"] = locator_for_span(db, item["book_id"],
             item.get("canonical_version"), item.get("source_start"),

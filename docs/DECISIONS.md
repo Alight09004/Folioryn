@@ -15,3 +15,8 @@
 | Chưa quyết định | Cơ chế sửa title/author và review provenance | Không suy đoán tên sách từ filename như metadata đáng tin |
 | Chưa quyết định | Ngưỡng chất lượng dịch và corpus đánh giá thực | Automated terminology checks không chứng minh độ trung thành/ngữ điệu |
 | Chưa quyết định | Hạ tầng public, bảo mật mở rộng và giới hạn chi phí | Cần phê duyệt trước Phase D3/deployment/Primary migration |
+
+| Confirmed for development, 2026-12-08 | Separate authorial PDF sections from technical translation units and retrieval chunks | Use validated outline/TOC/visible-heading evidence, retain uncertain content and warnings, never call a 30k-character window an authorial chapter. |
+| Confirmed for development, 2026-12-08 | Keep immutable source candidates and require explicit owner-authorized activation | No automatic Maurice promotion; preserve historic source, revisions and citations. Active search is version-filtered. |
+| Confirmed for development, 2026-12-08 | Pin each new translation job to canonical source version as well as content hash | Two structures can share identical text hashes; migration 0013 backfills uniquely identifiable historical jobs and fences ambiguous ones. |
+| Open | Quality threshold for promoting real reprocessed books and manual review UI | Synthetic and one real 56-page structure comparison do not prove general reading-order or paragraph fidelity. |

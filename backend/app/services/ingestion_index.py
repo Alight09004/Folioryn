@@ -26,6 +26,7 @@ def upsert_batch(book, text: str, chunks: list, chapters: dict[str, int]) -> Non
             "source_end": chunk.source_end, "canonical_version": chunk.canonical_version,
             "source_unit_ids": locator.get("unit_ids", []),
             "source_locator": locator.get("source", {}),
+            "document_role": locator.get("role", "main"),
             "text": text[chunk.source_start:chunk.source_end],
         }))
     client = get_qdrant_client()

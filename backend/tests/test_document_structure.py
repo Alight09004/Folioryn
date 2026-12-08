@@ -1,0 +1,137 @@
+"""Synthetic structure guarantees plus an opt-in private Maurice reference."""
+
+import collections
+import hashlib
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from app.services.document_structure import STRUCTURE_VERSION, Heading, pdf_outline, pdf_paragraph_breaks, structure_pdf
+from app.services.normalization import build
+from app.services.parsers.base import Extraction, ParsedBlock
+
+
+BOOK_ID = "55c94130-a951-4dc0-bfe3-35dd97d793b5"
+SOURCE_HASH = "a" * 64
+
+
+def _source(pages, headings=(), layout=None):
+    blocks = [ParsedBlock(text, "paragraph", {"format": "pdf", "page": number,
+        "extraction_method": "native"}) for number, text in enumerate(pages, 1)]
+    fingerprint = hashlib.sha256(json.dumps(pages).encode()).hexdigest()
+    extracted = structure_pdf(Extraction(blocks, len(blocks), len(blocks),
+        pipeline_fingerprint=fingerprint), list(headings), layout)
+    return extracted, build(BOOK_ID, SOURCE_HASH, extracted, pipeline_version=STRUCTURE_VERSION)
+
+
+def test_outline_requires_visible_heading_and_keeps_every_source_line():
+    pages = ["Title page", "Contents\nChapter 1\nChapter 2",
+             "1\nChapter 1\nFirst paragraph.\nAnother paragraph.",
+             "2\nChapter 2\nSecond paragraph."]
+    headings = [Heading("Contents", 2, "pdf_outline", "high"),
+                Heading("Chapter 1", 3, "pdf_outline", "high"),
+                Heading("Chapter 2", 4, "pdf_outline", "high")]
+    extracted, canonical = _source(pages, headings)
+    assert [c["title"] for c in canonical.chapters] == ["Section 1", "Contents", "Chapter 1", "Chapter 2"]
+    assert [c["role"] for c in canonical.chapters] == ["front_matter", "contents", "main", "main"]
+    assert "First paragraph." in canonical.text and "Second paragraph." in canonical.text
+    assert "Title page" in canonical.text and "Contents" in canonical.text
+    assert collections.Counter(u["role"] for u in canonical.units)["page_label"] == 2
+    assert all(u["locator"]["page"] in {1, 2, 3, 4} for u in canonical.units)
+    assert not extracted.needs_review
+
+
+def test_incorrect_outline_is_warning_not_fabricated_chapter():
+    extracted, canonical = _source(["Preface", "Actual prose."],
+        [Heading("Not present", 2, "pdf_outline", "high")])
+    assert "outline_heading_not_visible_page:2" in extracted.warnings
+    assert "semantic_chapters_unverified" in extracted.warnings
+    assert all(c["title"] != "Not present" for c in canonical.chapters)
+
+
+def test_outline_depth_is_preserved_as_provenance():
+    _, canonical = _source(["Part I\nFirst.", "Chapter 1\nSecond."],
+        [Heading("Part I", 1, "pdf_outline", "high", 0),
+         Heading("Chapter 1", 2, "pdf_outline", "high", 2)])
+    assert [chapter["locator"].get("hierarchy_level") for chapter in canonical.chapters] == [0, 2]
+
+
+def test_no_outline_uses_repeated_visible_chapter_pattern_without_size_split():
+    text = "Chapter 1\n" + ("A long paragraph. " * 2400)
+    extracted, canonical = _source([text, "Chapter 2\nA second chapter."], [])
+    assert [c["title"] for c in canonical.chapters] == ["Chapter 1", "Chapter 2"]
+    assert canonical.chapters[0]["end"] - canonical.chapters[0]["start"] > 30000
+    assert "semantic_chapters_unverified" not in extracted.warnings
+    assert len([u for u in canonical.units if u["chapter_id"] == canonical.chapters[0]["id"]]) > 10
+
+
+def test_text_toc_requires_unique_monotonic_visible_matches():
+    pages = ["Contents\nThe Road\nThe Door\nThe Garden",
+             "The Road\nFirst section.", "The Door\nSecond section.",
+             "The Garden\nThird section."]
+    extracted, canonical = _source(pages, [])
+    assert [c["title"] for c in canonical.chapters] == [
+        "Contents", "The Road", "The Door", "The Garden"]
+    assert [c["structure_confidence"] for c in canonical.chapters] == ["medium"] * 4
+    assert "semantic_chapters_unverified" not in extracted.warnings
+
+
+def test_ambiguous_no_outline_stays_unclassified_not_authoritative():
+    extracted, canonical = _source(["A beginning.", "A continuation."], [])
+    assert len(canonical.chapters) == 1
+    assert canonical.chapters[0]["structure_confidence"] == "unverified"
+    assert "semantic_chapters_unverified" in extracted.warnings
+
+
+def test_line_geometry_reconstructs_paragraphs_without_rewriting_words():
+    pages = ["Chapter 1\nFirst line\ncontinued line\nSecond paragraph.",
+             "Chapter 2\nFinal prose."]
+    layout = {1: (pages[0].splitlines(), {1, 3}), 2: (pages[1].splitlines(), {1})}
+    _, canonical = _source(pages, [], layout)
+    paragraphs = [b for b in canonical.blocks if b["kind"] == "paragraph"]
+    assert any("First line\ncontinued line" in canonical.text[b["start"]:b["end"]] for b in paragraphs)
+    assert any(canonical.text[b["start"]:b["end"]] == "Second paragraph." for b in paragraphs)
+    assert all(canonical.text[b["start"]:b["end"]].strip() for b in paragraphs)
+
+
+def test_source_ids_are_stable_and_version_changes_when_extraction_changes():
+    _, first = _source(["Chapter 1\nSome prose.", "Chapter 2\nMore prose."])
+    _, again = _source(["Chapter 1\nSome prose.", "Chapter 2\nMore prose."])
+    _, altered = _source(["Chapter 1\nSome changed prose.", "Chapter 2\nMore prose."])
+    assert [u["id"] for u in first.units] == [u["id"] for u in again.units]
+    assert first.digest != altered.digest
+    assert first.chapters[0]["hash"] != altered.chapters[0]["hash"]
+
+
+def test_private_maurice_exact_reference_if_available():
+    root = Path(__file__).resolve().parents[1] / "data" / "local_objects_folioryn_dev"
+    matches = list(root.glob("users/*/books/9f5ad32d-2511-4443-9924-eb8d19b9be81/original.pdf"))
+    if not matches:
+        pytest.skip("Private Maurice original is unavailable on this machine")
+    original = matches[0]
+    assert hashlib.sha256(original.read_bytes()).hexdigest() == "866ab5208fc68efbbb35d243f48472bf6ccbaa53bc2a81c9d4bc247e76baafff"
+    outline, warnings = pdf_outline(original)
+    assert not warnings
+    assert len(outline) == 12
+    assert [item.page for item in outline[1:]] == [5, 8, 13, 17, 21, 24, 28, 33, 39, 44, 50]
+    artifacts = sorted((original.parent / "extraction").glob("*/page-*.json"))
+    if len(artifacts) != 56:
+        pytest.skip("Private page checkpoints are unavailable")
+    blocks = [ParsedBlock(**entry) for path in artifacts
+              for entry in json.loads(path.read_text(encoding="utf-8"))["blocks"]]
+    extracted = structure_pdf(Extraction(blocks, 56, 56,
+        pipeline_fingerprint="maurice-test-checkpoints"), outline, pdf_paragraph_breaks(original))
+    canonical = build("9f5ad32d-2511-4443-9924-eb8d19b9be81",
+        "866ab5208fc68efbbb35d243f48472bf6ccbaa53bc2a81c9d4bc247e76baafff",
+        extracted, pipeline_version=STRUCTURE_VERSION)
+    assert [item["title"] for item in canonical.chapters if item["role"] == "main"] == [
+        item.title for item in outline[1:]]
+    assert len(canonical.chapters) == 13
+    assert len([b for b in canonical.blocks if b["locator"].get("page") == 56]) > 0
+    assert {"cover", "contents", "main", "back_matter", "page_label"}.issubset(
+        {b["formatting"].get("role") for b in canonical.blocks})
+    assert "cover_ocr_requires_source_review" in extracted.warnings
+    assert all(canonical.text[u["start"]:u["end"]].strip() for u in canonical.units)
+    assert all(canonical.text[c["start"]:c["end"]].strip() for c in canonical.chunks)

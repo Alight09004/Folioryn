@@ -1,5 +1,6 @@
 from typing import Literal
 from datetime import datetime
+import json
 import os
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -87,6 +88,9 @@ class ChapterOut(BaseModel):
     source_start: int
     source_end: int
     unit_count: int
+    document_role: str = "main"
+    structure_confidence: str = "unverified"
+    hierarchy_level: int = 0
     translations: list[ChapterProgress]
 
 
@@ -195,10 +199,25 @@ def _fact(item):
             "valid_from", "valid_until", "approval", "provenance", "version", "known_from_chapter")}
 
 
+def _active_chapter(db: Session, book, chapter_id: str) -> Chapter:
+    chapter = db.get(Chapter, chapter_id)
+    if not chapter or chapter.book_id != book.id or chapter.canonical_version != book.canonical_version:
+        raise HTTPException(404, "Chapter not found in active source")
+    return chapter
+
+
 @router.get("/chapters", response_model=list[ChapterOut])
 def chapters(book_id: str, db: Session = Depends(get_db)):
+    def level(chapter: Chapter) -> int:
+        try:
+            value = json.loads(chapter.source_locator or "{}").get("hierarchy_level", 0)
+            return value if isinstance(value, int) and 0 <= value <= 12 else 0
+        except (TypeError, ValueError, AttributeError):
+            return 0
+
     book = require_book(db, book_id)
-    chapters = db.scalars(select(Chapter).where(Chapter.book_id == book_id).order_by(Chapter.ordinal)).all()
+    chapters = db.scalars(select(Chapter).where(Chapter.book_id == book_id,
+        Chapter.canonical_version == book.canonical_version).order_by(Chapter.ordinal)).all()
     if not chapters:
         db.rollback()
         return [{"id": chapter.id, "ordinal": chapter.ordinal, "title": chapter.title,
@@ -211,7 +230,9 @@ def chapters(book_id: str, db: Session = Depends(get_db)):
         runs = db.scalars(select(TranslationRun).where(TranslationRun.chapter_id == chapter.id)).all()
         result.append({"id": chapter.id, "ordinal": chapter.ordinal, "title": chapter.title,
                        "source_start": chapter.source_start, "source_end": chapter.source_end,
-                       "unit_count": total,
+                       "unit_count": total, "document_role": chapter.document_role,
+                       "structure_confidence": chapter.structure_confidence,
+                       "hierarchy_level": level(chapter),
                        "translations": [{"target_language": r.target_language, "status": r.status}
                                         for r in runs]})
     return result
@@ -226,10 +247,7 @@ def materialize_chapters(book_id: str, db: Session = Depends(get_db)):
 @router.put("/chapters/{chapter_id}/summary", response_model=SummaryOut)
 def upsert_summary(book_id: str, chapter_id: str, body: SummaryWrite, db: Session = Depends(get_db)):
     materialize(db, book_id)
-    require_book(db, book_id)
-    chapter = db.get(Chapter, chapter_id)
-    if chapter is None or chapter.book_id != book_id:
-        raise HTTPException(404, "Chapter not found")
+    chapter = _active_chapter(db, require_book(db, book_id), chapter_id)
     item = db.scalar(select(ChapterSummary).where(ChapterSummary.chapter_id == chapter_id,
                     ChapterSummary.target_language == body.target_language))
     if item is None:
@@ -251,10 +269,7 @@ def upsert_summary(book_id: str, chapter_id: str, body: SummaryWrite, db: Sessio
 
 @router.get("/chapters/{chapter_id}/summary", response_model=list[SummaryOut])
 def chapter_summaries(book_id: str, chapter_id: str, db: Session = Depends(get_db)):
-    require_book(db, book_id)
-    chapter = db.get(Chapter, chapter_id)
-    if chapter is None or chapter.book_id != book_id:
-        raise HTTPException(404, "Chapter not found")
+    chapter = _active_chapter(db, require_book(db, book_id), chapter_id)
     return [{"id": x.id, "target_language": x.target_language, "summary": x.summary,
              "approval": x.approval, "provenance": x.provenance, "version": x.version} for x in db.scalars(
                  select(ChapterSummary).where(ChapterSummary.chapter_id == chapter_id)).all()]
@@ -372,10 +387,7 @@ def translate(book_id: str, chapter_id: str, body: TranslateRequest, db: Session
 
 @router.get("/chapters/{chapter_id}/translations", response_model=list[TranslationOut])
 def translations(book_id: str, chapter_id: str, target_language: str = Query(min_length=2), db: Session = Depends(get_db)):
-    require_book(db, book_id)
-    chapter = db.get(Chapter, chapter_id)
-    if chapter is None or chapter.book_id != book_id:
-        raise HTTPException(404, "Chapter not found")
+    chapter = _active_chapter(db, require_book(db, book_id), chapter_id)
     rows = db.execute(select(TranslationRevision, SourceUnit).join(SourceUnit).where(
         SourceUnit.chapter_id == chapter_id, TranslationRevision.target_language == target_language
     ).order_by(SourceUnit.ordinal, TranslationRevision.revision)).all()
@@ -391,9 +403,7 @@ def chapter_reader(book_id: str, chapter_id: str, target_language: str = Query(d
                    offset: int = Query(default=0, ge=0), limit: int = Query(default=20, ge=1, le=50),
                    db: Session = Depends(get_db)):
     book = require_book(db, book_id)
-    chapter = db.get(Chapter, chapter_id)
-    if chapter is None or chapter.book_id != book_id:
-        raise HTTPException(404, "Chapter not found")
+    chapter = _active_chapter(db, book, chapter_id)
     total = db.scalar(select(func.count(SourceUnit.id)).where(SourceUnit.chapter_id == chapter_id)) or 0
     units = db.scalars(select(SourceUnit).where(SourceUnit.chapter_id == chapter_id)
         .order_by(SourceUnit.ordinal).offset(offset).limit(limit)).all()
@@ -417,8 +427,7 @@ def chapter_reader(book_id: str, chapter_id: str, target_language: str = Query(d
 @router.post("/chapters/{chapter_id}/units/{unit_id}/corrections", status_code=201, response_model=CorrectionOut)
 def correct_translation(book_id: str, chapter_id: str, unit_id: str, body: TranslationCorrection,
                         db: Session = Depends(get_db)):
-    require_book(db, book_id)
-    chapter = db.get(Chapter, chapter_id)
+    chapter = _active_chapter(db, require_book(db, book_id), chapter_id)
     unit = db.get(SourceUnit, unit_id)
     if chapter is None or chapter.book_id != book_id or unit is None or unit.chapter_id != chapter_id:
         raise HTTPException(404, "Translation unit not found")

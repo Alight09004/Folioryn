@@ -1,5 +1,3 @@
-"""Durable ingestion workflow; external operations run outside DB transactions."""
-
 import hashlib
 import json
 import os
@@ -15,8 +13,9 @@ from fastapi import HTTPException
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.models import Book, Chapter, DocumentBlock, IngestionJob, RetrievalChunk, SourceUnit, ExtractionRun, ExtractionPage
+from app.models import Book, Chapter, DocumentBlock, IngestionJob, RetrievalChunk, SourceUnit, ExtractionRun, ExtractionPage, SourceVersion
 from app.services.ingestion_index import upsert_batch, verify_ids
+from app.services.document_structure import STRUCTURE_VERSION
 from app.services.normalization import build
 from app.services.parsers.base import Extraction, ExtractionError, ParsedBlock, sniff
 from app.services.source_language import detect_source_language
@@ -167,8 +166,16 @@ def _pdf_checkpointed(factory: sessionmaker, job_id: str, token: str, path: Path
             db.commit()
         fingerprint = hashlib.sha256((config_hash + ":" + ":".join(
             page.artifact_sha256 for page in pages)).encode()).hexdigest()
-        return Extraction(blocks, total, len(pages), warnings, needs_review,
-                          pipeline_fingerprint=fingerprint)
+        from app.services.document_structure import pdf_outline, pdf_paragraph_breaks, structure_pdf
+        outline, outline_warnings = pdf_outline(path)
+        structured = structure_pdf(Extraction(blocks, total, len(pages),
+            warnings + outline_warnings, needs_review,
+            pipeline_fingerprint=fingerprint), outline, pdf_paragraph_breaks(path))
+        if any(w.startswith(("outline_heading_not_visible",
+            "cover_ocr_requires_source_review", "paragraph_geometry_unverified"))
+            for w in structured.warnings):
+            structured.needs_review = True
+        return structured
     finally:
         native.close()
         rendered.close()
@@ -340,10 +347,15 @@ def _parse_stage(factory: sessionmaker, job_id: str, token: str) -> None:
                 db.commit()
         extracted = (_pdf_checkpointed(factory, job_id, token, source_path, book_id, book_owner, expected)
                      if fmt == "pdf" else _parse(source_path, fmt, progress))
+        if fmt == "pdf":
+            from app.services.document_structure import pdf_metadata
+            detected_title, detected_author = pdf_metadata(source_path)
+        else:
+            detected_title = detected_author = None
         if extracted.expected_sections != extracted.processed_sections:
             raise ExtractionError("incomplete_document", "Not all source sections were processed")
         canonical = build(book_id, expected, extracted, MAX_CHARS,
-                          pipeline_version="d1-ocr-v1" if fmt == "pdf" else "d1-nfc-v1")
+                          pipeline_version=STRUCTURE_VERSION if fmt == "pdf" else "d1-nfc-v1")
         language = detect_source_language(canonical.text, extracted.language)
         if language.warning:
             extracted.warnings.append(language.warning)
@@ -395,12 +407,15 @@ def _parse_stage(factory: sessionmaker, job_id: str, token: str) -> None:
             db.add_all(Chapter(id=c["id"], book_id=book_id, ordinal=c["ordinal"], title=c["title"],
                 source_start=c["start"], source_end=c["end"], source_hash=c["hash"],
                 source_byte_start=c["byte_start"], source_byte_end=c["byte_end"],
-                canonical_version=canonical.version, source_locator=json.dumps(c["locator"], ensure_ascii=False))
+                canonical_version=canonical.version, source_locator=json.dumps(c["locator"], ensure_ascii=False),
+                document_role=c["role"], structure_confidence=c["structure_confidence"],
+                translate_default=c["translate_default"])
                 for c in canonical.chapters)
             db.flush()
             db.add_all(SourceUnit(id=u["id"], chapter_id=u["chapter_id"], ordinal=u["ordinal"],
                 source_start=u["start"], source_end=u["end"], source_hash=u["hash"],
-                canonical_version=canonical.version, source_locator=json.dumps(u["locator"], ensure_ascii=False))
+                canonical_version=canonical.version, source_locator=json.dumps(u["locator"], ensure_ascii=False),
+                document_role=u.get("role", "main"), translate_default=u.get("translate_default", True))
                 for u in canonical.units)
             db.add_all(RetrievalChunk(id=c["id"], book_id=book_id, canonical_version=canonical.version,
                 chapter_id=c["chapter_id"], ordinal=c["ordinal"], source_start=c["start"],
@@ -410,7 +425,24 @@ def _parse_stage(factory: sessionmaker, job_id: str, token: str) -> None:
         book.normalized_storage_key = normalized_key
         book.normalized_sha256 = canonical.digest
         book.canonical_version = canonical.version
+        version_row = db.scalar(select(SourceVersion).where(SourceVersion.book_id == book_id,
+            SourceVersion.canonical_version == canonical.version))
+        if not version_row:
+            db.add(SourceVersion(id=str(uuid.uuid4()), book_id=book_id, owner_id=book_owner,
+                canonical_version=canonical.version, original_sha256=expected,
+                normalized_sha256=canonical.digest, normalized_storage_key=normalized_key,
+                source_language=language.code, manifest_storage_key=manifest_key,
+                detected_title=detected_title, detected_author=detected_author,
+                structure_version=STRUCTURE_VERSION if fmt == "pdf" else "d1-nfc-v1",
+                settings_hash=extracted.pipeline_fingerprint or hashlib.sha256(fmt.encode()).hexdigest(),
+                status="prepared", chapter_count=len(canonical.chapters),
+                unit_count=len(canonical.units), chunk_count=len(canonical.chunks),
+                warnings_json=json.dumps(extracted.warnings), comparison_json="{}"))
         book.source_language = language.code
+        if detected_title and (not book.title or book.title == Path(book.filename).stem):
+            book.title = detected_title
+        if detected_author and not book.author:
+            book.author = detected_author
         book.extraction_status = "needs_review" if extracted.needs_review else "complete"
         book.character_count = len(canonical.text)
         book.chapter_count = len(canonical.chapters)
@@ -537,6 +569,10 @@ def _verify_stage(factory: sessionmaker, job_id: str, token: str) -> None:
         job.stage = "complete"
         book.status = "ready"
         book.chunk_count = len(chunks)
+        version_row = db.scalar(select(SourceVersion).where(SourceVersion.book_id == book.id,
+            SourceVersion.canonical_version == job.canonical_version))
+        if version_row:
+            version_row.status = "active"
         if book.extraction_status != "reviewed":
             book.extraction_status = "complete"
         job.lease_token = None

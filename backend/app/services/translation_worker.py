@@ -577,7 +577,26 @@ def process_claim(factory: sessionmaker, job_id: str, token: str) -> None:
             db.commit()
             return
         book = db.get(Book, job.book_id)
-        chapters = db.scalars(select(Chapter).where(Chapter.book_id == job.book_id).order_by(Chapter.ordinal)).all()
+        from app.models import SourceVersion
+        ambiguous_legacy = False
+        if job.source_version is None and book.normalized_storage_key:
+            matching_versions = db.scalars(select(SourceVersion.canonical_version).where(
+                SourceVersion.book_id == book.id,
+                SourceVersion.normalized_sha256 == job.source_hash)).all()
+            ambiguous_legacy = len(matching_versions) > 1 or (
+                len(matching_versions) == 1 and matching_versions[0] != book.canonical_version)
+        if (ambiguous_legacy or
+                job.source_version and job.source_version != book.canonical_version or
+                book.normalized_sha256 and book.normalized_sha256 != job.source_hash):
+            job.status = "needs_review"
+            job.error_code = "source_changed"
+            job.lease_token = None
+            job.lease_expires_at = None
+            db.commit()
+            return
+        chapters = db.scalars(select(Chapter).where(Chapter.book_id == job.book_id,
+            Chapter.canonical_version == book.canonical_version,
+            Chapter.translate_default.is_(True)).order_by(Chapter.ordinal)).all()
         db.commit()
     try:
         source = None if book.normalized_storage_key else load_job_source(book, job.source_hash)
@@ -589,9 +608,11 @@ def process_claim(factory: sessionmaker, job_id: str, token: str) -> None:
                         TranslationRun.target_language == job.target_language))
                     if run and run.status == "complete":
                         total = db.scalar(select(func.count(SourceUnit.id)).where(
-                            SourceUnit.chapter_id == chapter.id)) or 0
+                            SourceUnit.chapter_id == chapter.id,
+                            SourceUnit.translate_default.is_(True))) or 0
                         done = db.scalar(select(func.count(func.distinct(TranslationRevision.unit_id)))
                             .join(SourceUnit).where(SourceUnit.chapter_id == chapter.id,
+                                SourceUnit.translate_default.is_(True),
                                 TranslationRevision.target_language == job.target_language,
                                 TranslationRevision.status == "complete")) or 0
                         stale = db.scalar(select(func.count(TranslationStaleUnit.id))
@@ -615,7 +636,8 @@ def process_claim(factory: sessionmaker, job_id: str, token: str) -> None:
                 if job is None:
                     db.rollback()
                     return
-                units = db.scalars(select(SourceUnit).where(SourceUnit.chapter_id == chapter.id)
+                units = db.scalars(select(SourceUnit).where(SourceUnit.chapter_id == chapter.id,
+                                   SourceUnit.translate_default.is_(True))
                                    .order_by(SourceUnit.ordinal)).all()
                 prior = db.scalar(select(TranslationProposal).where(
                     TranslationProposal.job_id == job.id, TranslationProposal.chapter_id == chapter.id,
@@ -658,7 +680,9 @@ def process_claim(factory: sessionmaker, job_id: str, token: str) -> None:
             if job is None:
                 db.rollback()
                 return
-            total = db.scalar(select(func.count(SourceUnit.id)).join(Chapter).where(Chapter.book_id == job.book_id)) or 0
+            total = db.scalar(select(func.count(SourceUnit.id)).join(Chapter).where(
+                Chapter.book_id == job.book_id, Chapter.canonical_version == book.canonical_version,
+                SourceUnit.translate_default.is_(True))) or 0
             stale = db.scalar(select(func.count(TranslationStaleUnit.id)).where(
                 TranslationStaleUnit.job_id == job.id, TranslationStaleUnit.resolved_at.is_(None))) or 0
             if total != job.total_units or stale or job.desired_state != "run":
