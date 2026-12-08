@@ -169,8 +169,8 @@ class TranslationJob(Base):
                         name="ck_translation_jobs_usage"),
         Index("ix_translation_jobs_claim", "status", "next_attempt_at", "lease_expires_at"),
         Index("uq_translation_jobs_active_book_language", "book_id", "target_language", unique=True,
-              postgresql_where=text("status IN ('queued','running','waiting_retry','paused','pause_requested','cancel_requested')"),
-              sqlite_where=text("status IN ('queued','running','waiting_retry','paused','pause_requested','cancel_requested')")),
+              postgresql_where=text("status IN ('queued','running','waiting_retry','paused','pause_requested','cancel_requested','awaiting_fallback_approval')"),
+              sqlite_where=text("status IN ('queued','running','waiting_retry','paused','pause_requested','cancel_requested','awaiting_fallback_approval')")),
     )
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     book_id: Mapped[str] = mapped_column(ForeignKey("books.id"), nullable=False, index=True)
@@ -202,6 +202,11 @@ class TranslationJob(Base):
     stale_units: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     stale_reason: Mapped[str | None] = mapped_column(String(100))
     error_code: Mapped[str | None] = mapped_column(String(60))
+    error_detail: Mapped[str | None] = mapped_column(String(60))
+    provider_policy: Mapped[str] = mapped_column(String(24), nullable=False, default="pinned", server_default="pinned")
+    execution_generation: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    manual_retries: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    style_instructions: Mapped[str] = mapped_column(String(500), nullable=False, default="", server_default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
@@ -219,8 +224,55 @@ class TranslationAttempt(Base):
     error_code: Mapped[str | None] = mapped_column(String(60))
     reserved_tokens: Mapped[int] = mapped_column(Integer, nullable=False)
     actual_tokens: Mapped[int | None] = mapped_column(Integer)
+    provider: Mapped[str | None] = mapped_column(String(20))
+    model: Mapped[str | None] = mapped_column(String(120))
+    execution_generation: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    error_detail: Mapped[str | None] = mapped_column(String(60))
+    estimated_input_tokens: Mapped[int | None] = mapped_column(Integer)
+    estimated_output_tokens: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class TranslationProviderSegment(Base):
+    __tablename__ = "translation_provider_segments"
+    __table_args__ = (UniqueConstraint("job_id", "generation"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    job_id: Mapped[str] = mapped_column(ForeignKey("translation_jobs.id"), nullable=False, index=True)
+    generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    provider: Mapped[str] = mapped_column(String(20), nullable=False)
+    model: Mapped[str] = mapped_column(String(120), nullable=False)
+    reason: Mapped[str] = mapped_column(String(60), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class TranslationFallbackProposal(Base):
+    __tablename__ = "translation_fallback_proposals"
+    __table_args__ = (UniqueConstraint("job_id", "execution_generation"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    job_id: Mapped[str] = mapped_column(ForeignKey("translation_jobs.id"), nullable=False, index=True)
+    execution_generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    from_provider: Mapped[str] = mapped_column(String(20), nullable=False)
+    from_model: Mapped[str] = mapped_column(String(120), nullable=False)
+    to_provider: Mapped[str] = mapped_column(String(20), nullable=False)
+    to_model: Mapped[str] = mapped_column(String(120), nullable=False)
+    source_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    reason: Mapped[str] = mapped_column(String(60), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class TranslationUsageAccount(Base):
+    __tablename__ = "translation_usage_accounts"
+    __table_args__ = (UniqueConstraint("owner_id", "period"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    owner_id: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
+    period: Mapped[str] = mapped_column(String(7), nullable=False)
+    requests_reserved: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    tokens_reserved: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
+    cost_reserved_microusd: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
 
 
 class TranslationProposal(Base):

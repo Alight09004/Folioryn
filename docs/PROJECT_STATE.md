@@ -36,6 +36,14 @@ Một lỗi citation thật được phát hiện trên canonical OCR đã tạo
 
 Crash/restart synthetic 100 trang trên Dev: worker dừng sau checkpoint trang 50; worker mới OCR đúng trang 51–100, tái dùng artifact trang 1, fence token cũ, tạo 100 page record và 100 chunk với locator đầu/giữa/cuối 1/51/100, hoàn thành READY trong 194,57 giây. Ingestion worker local đã được khởi động lại. Migration 0008 vẫn chỉ ở Dev; `alembic current` và `alembic check` đã PASS. Không có migration Primary.
 
+## Translation reliability — kiểm tra 2026-12-08
+
+Branch `feature/translation-reliability-provider-handoff` thêm migrations 0009–0010 và Gemini-first job policy. Neon `folioryn-dev` đã áp dụng 0010 qua direct endpoint guard; `alembic check` không thấy drift. Neon Primary vẫn chưa áp dụng 0009–0010. Job Ollama lịch sử `b34abeb4-1816-44bf-953c-20502da75e44` vẫn failed `invalid_output`, provider `qwen2.5:3b`, 3 requests và 5.648 token reservation; không retry hoặc sửa job. Subtype invalid output lịch sử không thể xác định vì không lưu response/model diagnostic từ thời điểm lỗi.
+
+Unit/mock tests xác nhận validation subtype, bounded Gemini retry, proposal sau 3 thất bại, owner/fencing/duplicate approval, decline, expired proposal, bảo toàn revision khi chuyển Gemini→Ollama và user budget. Synthetic local Ollama `qwen2.5:3b` trả structured output cho 1–2 unit; đây không phải bằng chứng chất lượng dịch. Backend regression cuối `134 passed, 3 skipped` với pytest temp riêng dưới workspace; focused reliability `15 passed`. Frontend typecheck/build pass. Neon Dev read-only sau migration xác nhận version `0010_translation_style`, ba bảng mới và job Ollama lịch sử không đổi. Phép thử Neon concurrency test-owned cuối cùng pass; hai lần trước bị race shared queue rồi test được giới hạn theo job ID. Không có Gemini live call. Giá `GEMINI_COST_RATE_MICROUSD_PER_MILLION` trên Dev chưa được xác nhận/cấu hình dương; job Gemini mới phải bị từ chối có kiểm soát cho đến khi admin xác minh giá và budget. UI chủ yếu hiển thị tiến độ, provider và lựa chọn fallback, không làm người dùng quản lý token/fencing/proposal ID.
+
+Những thay đổi frontend landing/auth/library và `backend/app/routers/auth.py` hiện nằm trong working tree như công việc riêng của người dùng, không thuộc commit Translation Reliability. Chưa có browser E2E cho handoff, chưa có paid Gemini failover thật, và chưa thể tuyên bố chất lượng văn học hoặc public deployment.
+
 ## Nợ và việc tiếp theo
 
 P0: xác nhận chat/citation và refresh trong browser với tài khoản dev; điều tra 422 nếu tái xuất; hoàn thiện kiểm thử E2E với sách thực do người dùng sở hữu. P1: title/author extraction có provenance, Reader mode original/translated/bilingual, đánh giá bản dịch tiếng Việt bằng con người. P2: long-book benchmark, public security hardening, monitoring và deployment gate. Phase D3 tạm hoãn.

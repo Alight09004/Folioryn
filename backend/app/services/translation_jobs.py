@@ -9,25 +9,32 @@ from sqlalchemy.orm import Session
 
 from app.models import (Chapter, SourceUnit, TranslationJob, TranslationRevision,
                         TranslationRun, TranslationStaleUnit, TranslationProposal)
+from app.models.translation import TranslationProviderSegment, TranslationFallbackProposal, TranslationAttempt
 from app.services.chapter_translation import digest, materialize, provider_config, require_book, source_text
 
 PROMPT_VERSION = "phase-c-1"
-ACTIVE = {"queued", "running", "waiting_retry", "paused"}
+ACTIVE = {"queued", "running", "waiting_retry", "paused", "awaiting_fallback_approval"}
 
 
 def create_job(db: Session, book_id: str, language: str, request_key: str | None,
                max_requests: int, max_tokens: int, max_cost_microusd: int,
                cost_rate_microusd_per_million: int, max_batch_units: int,
-               max_attempts: int) -> TranslationJob:
+               max_attempts: int, style_instructions: str = "") -> TranslationJob:
     if max_batch_units < 1 or max_batch_units > 8 or max_requests < 1 or max_tokens < 1 or max_attempts < 1:
         raise HTTPException(422, "Invalid job limits")
+    if len(style_instructions) > 500:
+        raise HTTPException(422, "Style instructions are too long")
     if (max_requests > int(os.getenv("PHASE_C_HARD_MAX_REQUESTS", "200")) or
             max_tokens > int(os.getenv("PHASE_C_HARD_MAX_TOKENS", "1000000")) or
             max_cost_microusd > int(os.getenv("PHASE_C_HARD_MAX_COST_MICROUSD", "5000000"))):
         raise HTTPException(422, "Job exceeds server budget ceiling")
-    provider, model = provider_config()
+    provider, model = provider_config(for_job=True)
+    if provider == "gemini" and not os.getenv("GEMINI_API_KEY"):
+        raise HTTPException(503, "Gemini translation is not configured")
     if provider == "gemini" and cost_rate_microusd_per_million <= 0:
-        raise HTTPException(422, "Gemini jobs require a positive cost rate")
+        raise HTTPException(503, "Gemini translation pricing is not configured")
+    if provider == "gemini" and max_cost_microusd <= 0:
+        raise HTTPException(422, "Gemini jobs require a spending limit")
     key = hashlib.sha256(f"{book_id}:{language}:{request_key or uuid.uuid4()}".encode()).hexdigest()
     existing = db.scalar(select(TranslationJob).where(TranslationJob.request_key == key))
     if existing:
@@ -40,8 +47,8 @@ def create_job(db: Session, book_id: str, language: str, request_key: str | None
     source_hash = book.normalized_sha256 or digest(source_text(book))
     prior = db.scalars(select(TranslationRun).join(Chapter).where(
         Chapter.book_id == book_id, TranslationRun.target_language == language)).all()
-    if any((r.provider, r.model) != (provider, model) for r in prior):
-        raise HTTPException(409, "Existing chapter run uses another provider/model")
+    # Historic run provenance is immutable; a new job may consume compatible
+    # completed units from a prior provider without changing their attribution.
     active = db.scalar(select(TranslationJob).where(TranslationJob.book_id == book_id,
         TranslationJob.target_language == language, TranslationJob.status.in_(ACTIVE)))
     if active:
@@ -49,15 +56,19 @@ def create_job(db: Session, book_id: str, language: str, request_key: str | None
     total = db.scalar(select(func.count(SourceUnit.id)).join(Chapter).where(Chapter.book_id == book_id)) or 0
     if not total:
         raise HTTPException(409, "Book has no translation units")
-    job = TranslationJob(book_id=book_id, target_language=language, provider=provider, model=model,
+    job = TranslationJob(id=str(uuid.uuid4()), book_id=book_id, target_language=language, provider=provider, model=model,
         prompt_version=PROMPT_VERSION, source_hash=source_hash, request_key=key,
         status="queued", desired_state="run", max_attempts=max_attempts,
         max_requests=max_requests, requests_used=0, max_tokens=max_tokens, tokens_used=0,
         max_cost_microusd=max_cost_microusd, cost_used_microusd=0,
         cost_rate_microusd_per_million=cost_rate_microusd_per_million,
         max_batch_units=max_batch_units, total_units=total, completed_units=0,
-        stale_units=0, lease_generation=0)
+        stale_units=0, lease_generation=0,
+        provider_policy="gemini_approval" if provider == "gemini" else "pinned",
+        execution_generation=0, style_instructions=style_instructions.strip())
     db.add(job)
+    db.add(TranslationProviderSegment(job_id=job.id, generation=0,
+        provider=provider, model=model, reason="created"))
     try:
         db.commit()
     except IntegrityError as exc:
@@ -74,6 +85,14 @@ def job_progress(db: Session, job: TranslationJob) -> dict:
             TranslationRevision.status == "complete")) or 0
     stale = db.scalar(select(func.count(TranslationStaleUnit.id)).where(
         TranslationStaleUnit.job_id == job.id, TranslationStaleUnit.resolved_at.is_(None))) or 0
+    attempts = db.scalars(select(TranslationAttempt).where(TranslationAttempt.job_id == job.id)).all()
+    reported = sum(a.actual_tokens for a in attempts if a.actual_tokens is not None)
+    unknown = sum(a.reserved_tokens for a in attempts if a.actual_tokens is None)
+    proposal = db.scalar(select(TranslationFallbackProposal).where(
+        TranslationFallbackProposal.job_id == job.id,
+        TranslationFallbackProposal.status == "pending").order_by(TranslationFallbackProposal.created_at.desc())) if job.status == "awaiting_fallback_approval" else None
+    segments = db.scalars(select(TranslationProviderSegment).where(
+        TranslationProviderSegment.job_id == job.id).order_by(TranslationProviderSegment.generation)).all()
     return {"id": job.id, "book_id": job.book_id, "target_language": job.target_language,
         "status": job.status, "desired_state": job.desired_state, "provider": job.provider,
         "model": job.model, "completed_units": max(0, done - stale), "total_units": total,
@@ -81,7 +100,18 @@ def job_progress(db: Session, job: TranslationJob) -> dict:
         "max_requests": job.max_requests, "tokens_used": job.tokens_used,
         "max_tokens": job.max_tokens, "cost_used_microusd": job.cost_used_microusd,
         "max_cost_microusd": job.max_cost_microusd, "error_code": job.error_code,
-        "lease_expires_at": job.lease_expires_at}
+        "lease_expires_at": job.lease_expires_at, "error_detail": job.error_detail,
+        "retry_eligible": job.status == "failed" and job.manual_retries < 2 and
+            job.requests_used < job.max_requests and job.tokens_used < job.max_tokens and
+            job.error_code not in {"budget_exhausted", "user_budget_exhausted", "source_changed",
+                "job_configuration", "provider_rejected", "provider_auth"},
+        "next_attempt_at": job.next_attempt_at,
+        "reported_tokens": reported, "unknown_reserved_tokens": unknown,
+        "remaining_requests": max(0, job.max_requests - job.requests_used),
+        "remaining_tokens": max(0, job.max_tokens - job.tokens_used),
+        "fallback_proposal": {"id": proposal.id, "provider": proposal.to_provider,
+            "model": proposal.to_model, "expires_at": proposal.expires_at} if proposal else None,
+        "provider_history": [{"provider": s.provider, "model": s.model} for s in segments]}
 
 
 def control_job(db: Session, job: TranslationJob, action: str) -> TranslationJob:
@@ -94,14 +124,20 @@ def control_job(db: Session, job: TranslationJob, action: str) -> TranslationJob
         if job.status != "running":
             job.status = "canceled"
     elif action in {"resume", "retry"} and job.status in {"paused", "failed", "needs_review", "waiting_retry"}:
-        if job.error_code == "budget_exhausted":
+        if job.error_code in {"budget_exhausted", "user_budget_exhausted"}:
             raise HTTPException(409, "Job budget is exhausted")
         job.desired_state = "run"
         if job.status == "needs_review":
             job.refresh_generation += 1
+        if action == "retry" and job.status == "failed":
+            if job.manual_retries >= 2 or job.requests_used >= job.max_requests or job.tokens_used >= job.max_tokens:
+                raise HTTPException(409, "Manual retry limit or job budget reached")
+            job.manual_retries += 1
+            job.refresh_generation += 1
         job.status = "queued"
         job.next_attempt_at = None
         job.error_code = None
+        job.error_detail = None
     else:
         raise HTTPException(409, "Job action is invalid for its current state")
     db.commit()

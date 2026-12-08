@@ -79,6 +79,7 @@ def isolated(monkeypatch):
                         lambda texts: [[float(len(text) % 7)] * 384 for text in texts])
     monkeypatch.setattr(ingestion_index, "get_qdrant_client", lambda: vectors)
     monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    monkeypatch.setenv("TRANSLATION_JOB_PROVIDER", "ollama")
     monkeypatch.setenv("LLM_MODEL", "d1-test-model")
     yield factory, r2, vectors
     engine.dispose()

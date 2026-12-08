@@ -1,6 +1,8 @@
 import hashlib
 import json
 import math
+import os
+import random
 import threading
 import time
 import uuid
@@ -14,9 +16,11 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.models import (Book, Chapter, SourceUnit, TranslationAttempt, TranslationJob,
                         TranslationProposal, TranslationRevision, TranslationRun, TranslationStaleUnit)
+from app.models.translation import TranslationUsageAccount
+from app.services.translation_handoff import propose
 from app.services.chapter_translation import MAX_CONTEXT_CHARS, digest, memory_for, source_text
 from app.services.source_access import chapter_text
-from app.services.translation import generate_recap, translate_units
+from app.services.translation import ProviderOutputError, generate_recap, translate_units
 
 LEASE_SECONDS = 90
 HEARTBEAT_SECONDS = 15
@@ -121,16 +125,40 @@ def _estimate(chars: int, outputs: int) -> int:
     return math.ceil(chars / 2) + outputs
 
 
+def _context_limit(provider: str) -> int:
+    return int(os.getenv("OLLAMA_TRANSLATION_NUM_CTX", "4096")) if provider == "ollama" else int(
+        os.getenv("GEMINI_TRANSLATION_CONTEXT_TOKENS", "8192"))
+
+
 def _cost(tokens: int, rate: int) -> int:
     return math.ceil(tokens * rate / 1_000_000)
 
 
-def reserve(db: Session, job_id: str, token: str, unit_ids: list[str], estimated: int) -> TranslationAttempt | None:
+def _charge_owner_excess(db: Session, job: TranslationJob, attempt: TranslationAttempt,
+                         excess: int, provider: str) -> bool:
+    book = db.get(Book, job.book_id)
+    if not book.owner_id or excess <= 0:
+        return False
+    period = attempt.created_at.strftime("%Y-%m")
+    account = db.scalar(select(TranslationUsageAccount).where(
+        TranslationUsageAccount.owner_id == book.owner_id,
+        TranslationUsageAccount.period == period).with_for_update())
+    if account:
+        account.tokens_reserved += excess
+        account.cost_reserved_microusd += _cost(excess,
+            job.cost_rate_microusd_per_million if provider == "gemini" else 0)
+        return (account.tokens_reserved > int(os.getenv("TRANSLATION_USER_MAX_TOKENS", "1000000")) or
+                account.cost_reserved_microusd > int(os.getenv("TRANSLATION_USER_MAX_COST_MICROUSD", "5000000")))
+    return False
+
+
+def reserve(db: Session, job_id: str, token: str, unit_ids: list[str], estimated: int,
+            output_cap: int = 0) -> TranslationAttempt | None:
     job = owns(db, job_id, token)
     if job is None or job.desired_state != "run":
         db.rollback()
         return None
-    cost = _cost(estimated, job.cost_rate_microusd_per_million)
+    cost = _cost(estimated, job.cost_rate_microusd_per_million if job.provider == "gemini" else 0)
     if (job.requests_used + 1 > job.max_requests or job.tokens_used + estimated > job.max_tokens or
             job.cost_used_microusd + cost > job.max_cost_microusd):
         job.status = "failed"
@@ -141,7 +169,8 @@ def reserve(db: Session, job_id: str, token: str, unit_ids: list[str], estimated
     key = json.dumps(unit_ids, separators=(",", ":"))
     attempts = db.scalars(select(TranslationAttempt).where(TranslationAttempt.job_id == job_id)).all()
     matching = [x for x in attempts if set(json.loads(x.unit_ids)) & set(unit_ids)]
-    retry_count = 1 + sum(1 for x in matching if x.refresh_generation == job.refresh_generation)
+    retry_count = 1 + sum(1 for x in matching if x.refresh_generation == job.refresh_generation
+                          and x.execution_generation == job.execution_generation)
     attempt_no = 1 + max((x.attempt_number for x in matching if x.unit_ids == key), default=0)
     if retry_count > job.max_attempts:
         job.status = "failed"
@@ -149,9 +178,36 @@ def reserve(db: Session, job_id: str, token: str, unit_ids: list[str], estimated
         job.lease_token = None
         db.commit()
         return None
+    book = db.get(Book, job.book_id)
+    if book.owner_id:
+        period = db_now(db).strftime("%Y-%m")
+        # Works on PostgreSQL and SQLite. Unique(owner_id, period) serializes
+        # simultaneous reservations by different jobs for the same user.
+        from sqlalchemy import text
+        db.execute(text("INSERT INTO translation_usage_accounts "
+            "(id, owner_id, period, requests_reserved, tokens_reserved, cost_reserved_microusd) "
+            "VALUES (:id, :owner, :period, 0, 0, 0) ON CONFLICT (owner_id, period) DO NOTHING"),
+            {"id": str(uuid.uuid4()), "owner": book.owner_id, "period": period})
+        account = db.scalar(select(TranslationUsageAccount).where(
+            TranslationUsageAccount.owner_id == book.owner_id,
+            TranslationUsageAccount.period == period).with_for_update())
+        if (account.requests_reserved + 1 > int(os.getenv("TRANSLATION_USER_MAX_REQUESTS", "500")) or
+                account.tokens_reserved + estimated > int(os.getenv("TRANSLATION_USER_MAX_TOKENS", "1000000")) or
+                account.cost_reserved_microusd + cost > int(os.getenv("TRANSLATION_USER_MAX_COST_MICROUSD", "5000000"))):
+            job.status = "failed"
+            job.error_code = "user_budget_exhausted"
+            job.lease_token = None
+            db.commit()
+            return None
+        account.requests_reserved += 1
+        account.tokens_reserved += estimated
+        account.cost_reserved_microusd += cost
     attempt = TranslationAttempt(job_id=job_id, unit_ids=key, attempt_number=attempt_no,
         refresh_generation=job.refresh_generation, retry_count=retry_count,
-        status="reserved", reserved_tokens=estimated)
+        status="reserved", reserved_tokens=estimated, provider=job.provider, model=job.model,
+        execution_generation=job.execution_generation,
+        estimated_input_tokens=max(0, estimated - output_cap),
+        estimated_output_tokens=output_cap)
     db.add(attempt)
     job.requests_used += 1
     job.tokens_used += estimated
@@ -167,6 +223,20 @@ def _classify(exc: Exception) -> tuple[str, bool]:
         return "source_changed", False
     if isinstance(exc, JobConfigurationError):
         return "job_configuration", False
+    if isinstance(exc, ProviderOutputError):
+        return "invalid_output", True
+    status = getattr(exc, "status_code", getattr(exc, "code", None))
+    if isinstance(status, int):
+        if status == 429:
+            return "rate_limit", True
+        if status in (502, 503, 504):
+            return "provider_unavailable", True
+        if status in (401, 403):
+            return "provider_auth", False
+        if status in (400, 404, 413, 422):
+            if any(marker in str(exc).lower() for marker in ("context length", "context window", "too many tokens")):
+                return "context_window", False
+            return "provider_rejected", False
     if isinstance(exc, (ValueError, ValidationError)):
         return "invalid_output", True
     if isinstance(exc, HTTPException):
@@ -178,6 +248,17 @@ def _classify(exc: Exception) -> tuple[str, bool]:
     if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
         return "timeout_or_connection", True
     return "provider_error", True
+
+
+def _retry_delay(exc: Exception, retry_count: int) -> float:
+    base = min(300, 2 ** min(retry_count, 8)) + random.uniform(0, 1)
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    hint = headers.get("Retry-After") if headers is not None else getattr(exc, "retry_after", None)
+    try:
+        return max(base, min(3600, float(hint))) if hint is not None else base
+    except (TypeError, ValueError):
+        return base
 
 
 def fail_attempt(factory: sessionmaker, job_id: str, token: str, attempt_id: str,
@@ -194,17 +275,23 @@ def fail_attempt(factory: sessionmaker, job_id: str, token: str, attempt_id: str
         attempt = db.get(TranslationAttempt, attempt_id)
         attempt.status = "failed"
         attempt.error_code = code
+        attempt.error_detail = exc.code if isinstance(exc, ProviderOutputError) else None
         attempt.finished_at = db_now(db)
         if code in {"invalid_output", "batch_incompatible"} and batch_size > 1:
             job.max_batch_units = max(1, batch_size // 2)
             job.status = "queued"
         elif retryable and attempt.retry_count < job.max_attempts:
-            delay = min(300, 2 ** min(attempt.retry_count, 8))
+            delay = _retry_delay(exc, attempt.retry_count)
             job.status = "waiting_retry"
             job.next_attempt_at = db_now(db) + timedelta(seconds=delay)
         else:
             job.status = "failed"
+            if code == "rate_limit":
+                job.next_attempt_at = db_now(db) + timedelta(seconds=_retry_delay(exc, attempt.retry_count))
         job.error_code = code
+        job.error_detail = attempt.error_detail
+        if job.status == "failed":
+            propose(db, job, code)
         job.lease_token = None
         job.lease_expires_at = None
         db.commit()
@@ -237,6 +324,21 @@ def _plan_unit(db: Session, job: TranslationJob, chapter: Chapter, unit: SourceU
     lines, snapshot, locked = memory_for(db, job.book_id, chapter.ordinal, source,
                                           job.target_language, safe_context=True)
     context = "\n".join(lines)
+    if job.style_instructions:
+        style = job.style_instructions[:500]
+        context = "BOOK STYLE (user instruction): " + style + "\n" + context
+        snapshot["style_hash"] = digest(style)
+    previous = db.scalar(select(SourceUnit).where(SourceUnit.chapter_id == chapter.id,
+        SourceUnit.ordinal == unit.ordinal - 1))
+    if previous:
+        revision = _latest(db, previous.id, job.target_language)
+        if revision and revision.source_hash == previous.source_hash:
+            prior_text = text[previous.source_start - base:previous.source_end - base][-300:]
+            continuity = "\nPREVIOUS SOURCE: " + prior_text + "\nPREVIOUS TRANSLATION: " + revision.translated_text[-500:]
+            if len(context) + len(continuity) <= MAX_CONTEXT_CHARS:
+                context += continuity
+                snapshot["previous_translation"] = {"revision_id": revision.id,
+                    "source_hash": previous.source_hash}
     if len(context) > MAX_CONTEXT_CHARS:
         raise JobConfigurationError()
     fp = fingerprint(job, unit, snapshot)
@@ -253,8 +355,8 @@ def _run_for_chapter(db: Session, job: TranslationJob, chapter: Chapter) -> Tran
                              provider=job.provider, model=job.model, status="pending")
         db.add(run)
         db.commit()
-    elif (run.provider, run.model) != (job.provider, job.model):
-        raise JobConfigurationError()
+    # Keep the original run provenance; each revision and provider segment
+    # records the actual machine that produced subsequent output.
     return run
 
 
@@ -274,18 +376,26 @@ def process_translation(factory: sessionmaker, job_id: str, token: str, chapter_
     # Adjacent units share a context only when it is identical. This prevents
     # mixing chapter or temporal memory boundaries in one provider request.
     first_context = planned[0][2]
+    with factory() as db:
+        selected = db.get(TranslationJob, job_id)
+        context_limit = _context_limit(selected.provider)
     batch = []
     chars = len(first_context)
+    output_cap = 0
     for item in planned:
-        if batch and (item[2] != first_context or chars + len(item[1]) > MAX_BATCH_CHARS):
+        unit_output = max(512, math.ceil(len(item[1]) / 2) + 128)
+        if batch and (item[2] != first_context or chars + len(item[1]) > MAX_BATCH_CHARS or
+                      _estimate(chars + len(item[1]), output_cap + unit_output) > context_limit):
             break
+        if _estimate(chars + len(item[1]), output_cap + unit_output) > context_limit:
+            raise JobConfigurationError()
         batch.append(item)
         chars += len(item[1])
+        output_cap += unit_output
     unit_ids = [item[0].id for item in batch]
-    output_cap = 512 * len(batch)
     estimated = _estimate(chars, output_cap)
     with factory() as db:
-        attempt = reserve(db, job_id, token, unit_ids, estimated)
+        attempt = reserve(db, job_id, token, unit_ids, estimated, output_cap)
         if attempt is None:
             return
         attempt_id = attempt.id
@@ -297,7 +407,7 @@ def process_translation(factory: sessionmaker, job_id: str, token: str, chapter_
                 language, first_context, provider, model, output_cap)
         if [x.unit_id for x in result.translations] != unit_ids or any(
                 not x.translated_text.strip() for x in result.translations):
-            raise ValueError("Batch output alignment or content is invalid")
+            raise ProviderOutputError("wrong_unit_order")
     except Exception as exc:
         fail_attempt(factory, job_id, token, attempt_id, exc, len(batch))
         return
@@ -307,6 +417,9 @@ def process_translation(factory: sessionmaker, job_id: str, token: str, chapter_
             db.rollback()  # The stale worker's output is discarded.
             return
         attempt = db.get(TranslationAttempt, attempt_id)
+        if attempt.execution_generation != job.execution_generation:
+            db.rollback()
+            return
         if job.desired_state != "run":
             attempt.status = "discarded"
             attempt.finished_at = db_now(db)
@@ -318,17 +431,29 @@ def process_translation(factory: sessionmaker, job_id: str, token: str, chapter_
         attempt.finished_at = db_now(db)
         attempt.status = "complete"
         # Reservations are never refunded; excess reported usage is charged.
+        owner_over_budget = False
         if actual > attempt.reserved_tokens:
             excess = actual - attempt.reserved_tokens
             job.tokens_used += excess
-            job.cost_used_microusd += _cost(excess, job.cost_rate_microusd_per_million)
+            job.cost_used_microusd += _cost(excess, job.cost_rate_microusd_per_million if provider == "gemini" else 0)
+            owner_over_budget = _charge_owner_excess(db, job, attempt, excess, provider)
         over_budget = job.tokens_used > job.max_tokens or job.cost_used_microusd > job.max_cost_microusd
         run = _run_for_chapter(db, job, db.get(Chapter, chapter_id))
         invalid = False
         for item, output in zip(batch, result.translations):
-            unit, _, _, snapshot, locked, fp = item
+            unit, source, _, snapshot, locked, fp = item
             if any(term.translation.casefold() not in output.translated_text.casefold() for term in locked):
                 invalid = True
+                attempt.error_detail = "locked_term_missing"
+                continue
+            # Extreme length ratios are a review signal, not proof of fidelity.
+            # Preserve valid siblings in a batch and retry this unit alone.
+            source_length = len(source.strip())
+            translated_length = len(output.translated_text.strip())
+            if source_length >= 120 and (translated_length < source_length * 0.15 or
+                                          translated_length > source_length * 4):
+                invalid = True
+                attempt.error_detail = "suspicious_length"
                 continue
             prior = _latest(db, unit.id, language)
             if prior and prior.provider == "human":
@@ -349,12 +474,14 @@ def process_translation(factory: sessionmaker, job_id: str, token: str, chapter_
         run.status = "partial" if invalid else "running"
         if invalid:
             attempt.status = "partial"
-            attempt.error_code = "locked_term_missing"
+            attempt.error_code = "validation_failed"
+            job.error_code = "validation_failed"
+            job.error_detail = attempt.error_detail
             job.max_batch_units = max(1, len(batch) // 2)
         _finish_step(db, job)
-        if over_budget:
+        if over_budget or owner_over_budget:
             job.status = "failed"
-            job.error_code = "budget_exhausted"
+            job.error_code = "user_budget_exhausted" if owner_over_budget else "budget_exhausted"
         try:
             db.commit()
         except IntegrityError:
@@ -369,12 +496,19 @@ def process_recap(factory: sessionmaker, job_id: str, token: str, chapter: Chapt
         job = db.get(TranslationJob, job_id)
         translated = [(u.id, _latest(db, u.id, job.target_language).translated_text)
                       for u in new_units]
-    # Bound each recap call; if more units were completed, summarize in steps.
-    segment = translated[:max(1, min(8, len(translated)))]
     previous_summary = json.loads(prior.payload).get("summary", "") if prior else ""
+    # Bound each recap call; if more units were completed, summarize in steps.
+    segment = []
+    for passage in translated[:8]:
+        candidate = segment + [passage]
+        if segment and _estimate(len(previous_summary) + sum(len(x[1]) for x in candidate), 1024) > _context_limit(job.provider):
+            break
+        segment = candidate
+    if not segment or _estimate(len(previous_summary) + sum(len(x[1]) for x in segment), 1024) > _context_limit(job.provider):
+        raise JobConfigurationError()
     estimated = _estimate(len(previous_summary) + sum(len(x[1]) for x in segment), 1024)
     with factory() as db:
-        attempt = reserve(db, job_id, token, ["recap:" + u for u, _ in segment], estimated)
+        attempt = reserve(db, job_id, token, ["recap:" + u for u, _ in segment], estimated, 1024)
         if attempt is None:
             return
         attempt_id = attempt.id
@@ -392,6 +526,9 @@ def process_recap(factory: sessionmaker, job_id: str, token: str, chapter: Chapt
             db.rollback()
             return
         attempt = db.get(TranslationAttempt, attempt_id)
+        if attempt.execution_generation != job.execution_generation:
+            db.rollback()
+            return
         if job.desired_state != "run":
             attempt.status = "discarded"
             attempt.finished_at = db_now(db)
@@ -402,9 +539,11 @@ def process_recap(factory: sessionmaker, job_id: str, token: str, chapter: Chapt
         attempt.finished_at = db_now(db)
         actual = (result.input_tokens or 0) + (result.output_tokens or 0)
         attempt.actual_tokens = actual if result.input_tokens is not None and result.output_tokens is not None else None
+        owner_over_budget = False
         if actual > estimated:
             job.tokens_used += actual - estimated
-            job.cost_used_microusd += _cost(actual - estimated, job.cost_rate_microusd_per_million)
+            job.cost_used_microusd += _cost(actual - estimated, job.cost_rate_microusd_per_million if provider == "gemini" else 0)
+            owner_over_budget = _charge_owner_excess(db, job, attempt, actual - estimated, provider)
         over_budget = job.tokens_used > job.max_tokens or job.cost_used_microusd > job.max_cost_microusd
         new_covered = covered + len(segment)
         proposal = TranslationProposal(job_id=job.id, chapter_id=chapter.id, kind="summary",
@@ -421,9 +560,9 @@ def process_recap(factory: sessionmaker, job_id: str, token: str, chapter: Chapt
                 provider=provider, model=model, prompt_version=job.prompt_version,
                 source_max_chapter=chapter.ordinal))
         _finish_step(db, job)
-        if over_budget:
+        if over_budget or owner_over_budget:
             job.status = "failed"
-            job.error_code = "budget_exhausted"
+            job.error_code = "user_budget_exhausted" if owner_over_budget else "budget_exhausted"
         db.commit()
 
 
@@ -532,13 +671,17 @@ def process_claim(factory: sessionmaker, job_id: str, token: str) -> None:
                 job.lease_expires_at = None
             db.commit()
     except Exception as exc:
-        code, retryable = _classify(exc)
+        code, _ = _classify(exc)
         with factory() as db:
             job = owns(db, job_id, token)
             if job:
-                job.status = "failed" if not retryable else "waiting_retry"
+                # Provider calls have their own persisted attempts and bounded
+                # retries. Errors here occur before a reservation or outside a
+                # provider call; scheduling them again without an attempt would
+                # create an unlimited retry loop.
+                job.status = "failed"
                 job.error_code = code
-                job.next_attempt_at = db_now(db) + timedelta(seconds=10) if retryable else None
+                job.next_attempt_at = None
                 job.lease_token = None
                 job.lease_expires_at = None
                 db.commit()

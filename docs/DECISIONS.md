@@ -9,6 +9,8 @@
 | Đã xác nhận cho D1.1 | Chỉ reprocess PDF chưa có canonical source; artifact trang bất biến và hash-verified | Tránh ghi đè source/translation/vector của sách đã đọc hoặc dịch; promotion version mới cần thiết kế riêng |
 | Chưa quyết định | OCR cho CJK, scan lịch sử khó, review UI từng trang và sandbox OS | Pilot English/Vietnamese đơn giản không chứng minh chất lượng các nhóm này; giữ needs_review thay vì quảng bá hỗ trợ rộng |
 | Đã xác nhận | PostgreSQL queue, worker riêng, local embeddings, Qdrant và private object storage | Tránh thêm Redis/Celery khi chưa có nhu cầu vận hành thực |
+| Đã xác nhận 2026-12-08 | Job dịch mới ưu tiên Gemini; chỉ chuyển sang Ollama sau lỗi đủ điều kiện, retry hữu hạn và owner xác nhận | Job cũ giữ provider; không chuyển tự động; lưu provider segment và fence worker cũ; chi phí/request/token không reset khi đổi model |
+| Đã xác nhận 2026-12-08 | Chỉ ghi diagnostic validation an toàn; raw prompt/source/model response không nằm trong attempt metadata | Điều tra được subtype lỗi mới nhưng không thể suy ngược subtype của job Ollama lịch sử |
 | Đã xác nhận cho dev | Qdrant embedded đóng client sau mỗi thao tác có khóa, mở lại khi cần | API và worker không giữ khóa thư mục đồng thời; chưa kiểm thử tải cao, môi trường public cần Qdrant server riêng hoặc thiết kế truy cập khác |
 | Chưa quyết định | Cơ chế sửa title/author và review provenance | Không suy đoán tên sách từ filename như metadata đáng tin |
 | Chưa quyết định | Ngưỡng chất lượng dịch và corpus đánh giá thực | Automated terminology checks không chứng minh độ trung thành/ngữ điệu |
