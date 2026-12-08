@@ -1,6 +1,6 @@
 # Kiến trúc đang tồn tại
 
-`frontend/` là Next.js 16 + React 19 + TypeScript; API client gọi `/backend/*` qua Next rewrite đến FastAPI. FastAPI ở `backend/app/main.py`; route auth, storage, ingestion, translation, jobs, retrieval, chat trong `app/routers/`. PostgreSQL/SQLAlchemy 2.x lưu Book, structure, revisions, memory, jobs và sessions. Alembic chain hiện là `0001 → … → 0007`; không chỉnh các revision đã áp dụng.
+`frontend/` là Next.js 16 + React 19 + TypeScript; API client gọi `/backend/*` qua Next rewrite đến FastAPI. FastAPI ở `backend/app/main.py`; route auth, storage, ingestion, translation, jobs, retrieval, chat trong `app/routers/`. PostgreSQL/SQLAlchemy 2.x lưu Book, structure, revisions, memory, jobs và sessions. Alembic chain trên Neon Dev hiện là `0001 → … → 0008`; không chỉnh các revision đã áp dụng. Neon Primary chưa áp dụng 0008 trong phiên này.
 
 Upload D1 (`POST /ingestion/upload`) ghi Book và IngestionJob trước, lưu original theo `Book.storage_key`. `app.ingestion_worker` claim job bằng lease, tải từ object store, parser TXT/EPUB/PDF/DOCX → normalized UTF-8 + manifest → Chapter/SourceUnit/DocumentBlock/RetrievalChunk → embedding local → Qdrant batch upsert. `Book.normalized_storage_key`, canonical hash/version và source offsets nối extraction với translation. `app.services.source_language` phát hiện ngôn ngữ trên text đã chuẩn hóa; `und`/`mul` là kết quả thận trọng. Legacy `POST /storage/upload` còn contract TXT riêng.
 
@@ -8,6 +8,16 @@ Người dùng tạo `TranslationJob` qua API; `app.worker` claim theo PostgreSQ
 
 Search dùng Sentence Transformers local + Qdrant; filter owner/book trong truy vấn. Chat lấy excerpt rồi gọi provider và chỉ chấp nhận citation ID có trong context. Auth dùng opaque HttpOnly session cookie; `authenticated_db` và `owned_book` kiểm tra owner. Local dev có `STORAGE_BACKEND=local`, `QDRANT_PATH` riêng; production R2/Qdrant không được dùng làm test.
 
+## D1.1: PDF theo trang và OCR cục bộ
+
+PDF đi qua `app.services.ocr_pdf`: `pdfplumber` giữ text layer đáng tin; `pypdfium2` chỉ render trang hoặc vùng ảnh cần nhận dạng; Tesseract 5 nhận dạng bằng subprocess có timeout, không dùng shell. Ingestion worker giữ lease và fencing trong PostgreSQL, ghi mỗi kết quả trang vào `extraction_runs` / `extraction_pages` (migration 0008), cùng artifact JSON bất biến trong private object store. Checkpoint được xác minh bằng SHA-256 trước khi tái sử dụng. Không giữ transaction khi render/OCR. Sau đủ trang, canonical source, SourceUnit, chunks và citation page locator dùng đường D1 hiện có. Kết quả mới không tự thay canonical/translation của sách đã có nội dung.
+
+Trang có text layer đáng tin không OCR. Trang ảnh toàn phần được OCR; vùng ảnh đáng kể trên trang lai được crop. Text layer và OCR chồng lấn nhưng khác nhau được đánh dấu `uncertain`, không thể chuyển sang READY bằng thao tác accept-review thông thường. Chữ được OCR với confidence thấp hoặc thứ tự lai chưa chắc chắn cần review; trang thiếu nội dung không được index. Confidence không chứng minh đúng ngữ nghĩa. Dữ liệu nguồn giữ provenance `format/page/extraction_method`, và bbox khi OCR vùng ảnh. OCR initial language dùng text layer nếu đủ bằng chứng, nếu không thử `eng+vie`, cập nhật từ text nhận dạng; ngôn ngữ cuối được nhận diện lại trên canonical text. English, Vietnamese và French chỉ mới có số đo pilot trên fixture đơn giản; chưa có corpus chất lượng được duyệt. Ngôn ngữ/script khác chưa được xác nhận.
+
+Giới hạn mặc định: PDF 1000 trang, upload 25 MiB, canonical 10 triệu ký tự, render 180 DPI, tối đa 14 triệu pixel/trang và 6000 pixel/cạnh, ảnh PNG OCR tối đa 24 MiB, artifact trang 2 MiB, timeout OCR 90 giây/trang, stage 3600 giây. Các số này là guard vận hành Dev, không phải tuyên bố hỗ trợ sách scan 1000 trang. `app.ingestion_worker` xử lý một trang OCR mỗi lần; indexing vẫn theo batch 64. Worker cần Tesseract executable và `eng`, `vie`, `fra`, `osd` trong tessdata; xem `.env.example`.
+
+PDF parsing và Tesseract native chưa chạy trong sandbox OS chuyên dụng; giới hạn tài nguyên không thay thế sandbox. Page checkpoint chỉ có trên PostgreSQL, artifact nguyên bản/normalized/trang ở storage riêng tư. Mô hình DB vẫn lắp canonical/chunk trong RAM với quota; benchmark real 56 trang ở `PROJECT_STATE.md`. Chưa có benchmark 300–500 trang scan, OCR CJK, hoặc review UI theo từng trang. Không dùng OCR qua cloud.
+
 ## Ranh giới hiện tại
 
-Đây là private development MVP. Authentication chưa có email verification/account recovery/rate limiting; chưa có public deployment gate. PDF reading order và OCR là giới hạn extraction. Qdrant embedded phù hợp dev, không phải bằng chứng tải đồng thời lớn. API và worker đồng bộ qua DB, không Redis/Celery. Quality evaluation thực với nhiều chương và reviewer người vẫn cần làm.
+Đây là private development MVP. Authentication chưa có email verification/account recovery/rate limiting; chưa có public deployment gate. PDF reading order và chất lượng OCR là giới hạn extraction. Qdrant embedded phù hợp dev, không phải bằng chứng tải đồng thời lớn. API và worker đồng bộ qua DB, không Redis/Celery. Quality evaluation thực với nhiều chương và reviewer người vẫn cần làm.

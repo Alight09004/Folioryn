@@ -3,7 +3,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import BigInteger, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy import BigInteger, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -15,8 +15,10 @@ def new_id() -> str:
 
 class IngestionJob(Base):
     __tablename__ = "ingestion_jobs"
+    __table_args__ = (UniqueConstraint("book_id"),
+                      Index("ix_ingestion_jobs_claim", "status", "next_attempt_at", "lease_expires_at"))
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
-    book_id: Mapped[str] = mapped_column(ForeignKey("books.id"), nullable=False, unique=True, index=True)
+    book_id: Mapped[str] = mapped_column(ForeignKey("books.id"), nullable=False, index=True)
     request_key: Mapped[str] = mapped_column(String(120), nullable=False, unique=True)
     source_format: Mapped[str] = mapped_column(String(12), nullable=False)
     original_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -41,6 +43,34 @@ class IngestionJob(Base):
     error_code: Mapped[str | None] = mapped_column(String(60))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+
+
+class ExtractionRun(Base):
+    __tablename__ = "extraction_runs"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    job_id: Mapped[str] = mapped_column(ForeignKey("ingestion_jobs.id"), nullable=False, index=True)
+    book_id: Mapped[str] = mapped_column(ForeignKey("books.id"), nullable=False, index=True)
+    owner_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), index=True)
+    source_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    engine_version: Mapped[str] = mapped_column(String(100), nullable=False)
+    config_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(30), nullable=False, default="processing")
+    expected_pages: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class ExtractionPage(Base):
+    __tablename__ = "extraction_pages"
+    __table_args__ = (UniqueConstraint("run_id", "page_number"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    run_id: Mapped[str] = mapped_column(ForeignKey("extraction_runs.id"), nullable=False, index=True)
+    page_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    method: Mapped[str] = mapped_column(String(24), nullable=False)
+    artifact_key: Mapped[str] = mapped_column(Text, nullable=False)
+    artifact_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    confidence: Mapped[int | None] = mapped_column(Integer)
+    needs_review: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 
 class DocumentBlock(Base):

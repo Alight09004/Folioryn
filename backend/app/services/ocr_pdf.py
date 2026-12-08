@@ -1,0 +1,230 @@
+"""Bounded, page-aware PDF extraction. OCR is never a substitute for source review."""
+
+import csv
+import io
+import os
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+import pdfplumber
+import pypdfium2 as pdfium
+
+from app.services.parsers.base import ExtractionError, ParsedBlock
+from app.services.parsers.pdf import _image_coverage
+
+
+@dataclass
+class PageResult:
+    blocks: list[ParsedBlock]
+    method: str
+    confidence: float | None
+    warnings: list[str]
+    needs_review: bool = False
+
+
+def _scan_layout_warnings(image, page_number: int) -> list[str]:
+    """Flag obvious scan geometry risks; this cannot prove reading order."""
+    gray = image.convert("L")
+    gray.thumbnail((480, 640))
+    binary = gray.point(lambda value: 0 if value < 160 else 255)
+    width, height = binary.size
+    if width < 100 or height < 100:
+        return []
+    data = binary.tobytes()
+    columns = [data[x::width].count(0) for x in range(width)]
+    left = sum(columns[:width // 3])
+    right = sum(columns[width * 2 // 3:])
+    center = columns[width * 2 // 5:width * 3 // 5]
+    gutter = bool(left > 100 and right > 100 and center and
+                  sum(value <= 1 for value in center) >= len(center) * 0.6)
+    warnings = [f"multi_column_scan_review_page:{page_number}"] if gutter else []
+    if sum(columns) < 100:
+        return warnings
+    def line_score(picture):
+        pixels = picture.tobytes()
+        return sum(pixels[row * width:(row + 1) * width].count(0) ** 2
+                   for row in range(height))
+    baseline = line_score(binary)
+    scores = [(line_score(binary.rotate(angle, fillcolor=255)), angle)
+              for angle in (-8, -6, -4, -2, 2, 4, 6, 8)]
+    best, angle = max(scores)
+    if abs(angle) >= 4 and best > baseline * 1.3:
+        warnings.append(f"skewed_scan_review_page:{page_number}")
+    return warnings
+
+
+def _ocr(image, language: str) -> tuple[str, float | None]:
+    executable = os.getenv("OCR_TESSERACT_EXE", "tesseract")
+    tessdata = os.getenv("OCR_TESSDATA_DIR")
+    args = [executable, "stdin", "stdout"]
+    if tessdata:
+        args.extend(["--tessdata-dir", tessdata])
+    # PSM 1 enables orientation detection for rotated scanned pages.
+    args.extend(["-l", language, "--oem", "1", "--psm", "1", "tsv"])
+    stream = io.BytesIO()
+    image.save(stream, format="PNG")
+    if stream.tell() > int(os.getenv("OCR_MAX_IMAGE_BYTES", str(24 * 1024 * 1024))):
+        raise ExtractionError("resource_limit", "Rendered OCR page exceeds the image budget")
+    # A malformed page can generate a large TSV. Keep it off the Python heap,
+    # inside the private ingestion temp directory, and inspect size before read.
+    private_temp = Path(__file__).resolve().parents[2] / "data" / "ingestion_tmp"
+    private_temp.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryFile(dir=private_temp) as output:
+        try:
+            result = subprocess.run(args, input=stream.getvalue(), stdout=output,
+                                    stderr=subprocess.DEVNULL, shell=False, check=False,
+                                    timeout=int(os.getenv("OCR_PAGE_TIMEOUT_SECONDS", "90")))
+        except subprocess.TimeoutExpired as exc:
+            raise ExtractionError("ocr_timeout", "OCR page exceeded its time limit") from exc
+        except OSError as exc:
+            raise ExtractionError("ocr_unavailable", "Local OCR executable is unavailable") from exc
+        if result.returncode:
+            raise ExtractionError("ocr_failed", "Local OCR could not read a page")
+        if output.tell() > 16 * 1024 * 1024:
+            raise ExtractionError("resource_limit", "OCR output exceeded the page budget")
+        output.seek(0)
+        transcription = output.read().decode("utf-8-sig", errors="replace")
+    rows = csv.DictReader(io.StringIO(transcription), delimiter="\t")
+    lines: dict[tuple[str, str, str, str], list[str]] = {}
+    scores = []
+    for row in rows:
+        if row.get("level") != "5" or not (word := (row.get("text") or "").strip()):
+            continue
+        try:
+            confidence = float(row["conf"])
+        except (ValueError, TypeError):
+            continue
+        if confidence < 0:
+            continue
+        scores.append(confidence)
+        key = tuple(row.get(item, "") for item in ("block_num", "par_num", "line_num", "page_num"))
+        lines.setdefault(key, []).append(word)
+    return "\n".join(" ".join(words) for words in lines.values()).strip(), (sum(scores) / len(scores) if scores else None)
+
+
+def _render(document, index: int):
+    dpi = int(os.getenv("OCR_RENDER_DPI", "180"))
+    if not 120 <= dpi <= 240:
+        raise ExtractionError("resource_limit", "OCR rendering DPI is outside the supported range")
+    page = document[index]
+    try:
+        width, height = page.get_size()
+        pixels = width * height * (dpi / 72) ** 2
+        if pixels > int(os.getenv("OCR_MAX_PAGE_PIXELS", "14000000")) or max(width, height) * dpi / 72 > 6000:
+            raise ExtractionError("resource_limit", "PDF page dimensions exceed OCR budget")
+        return page.render(scale=dpi / 72).to_pil()
+    finally:
+        page.close()
+
+
+def extract_page(native_page, rendered_document, page_number: int, language: str = "eng") -> PageResult:
+    """Prefer native text; OCR image-only pages or substantial non-overlapping image regions."""
+    words = native_page.extract_words(x_tolerance=2, y_tolerance=3)
+    if len(words) > 20000:
+        raise ExtractionError("resource_limit", "PDF page has excessive text geometry")
+    native = (native_page.extract_text(x_tolerance=2, y_tolerance=3) or "").strip()
+    coverage = _image_coverage(native_page)
+    warnings = []
+    printable = [character for character in native if not character.isspace()]
+    corrupt = bool(printable and (native.count("\ufffd") > 0 or
+              sum(character.isalpha() for character in printable) / len(printable) < 0.35))
+    if corrupt:
+        warnings.append(f"unreliable_text_layer_page:{page_number}")
+    if not words and not native_page.images:
+        marks = sum(len(getattr(native_page, name, ()) or ()) for name in ("curves", "rects", "lines"))
+        if marks > 10:
+            return PageResult([], "uncertain", None, [f"vector_content_unverified_page:{page_number}"], True)
+        return PageResult([], "blank", None, [f"blank_page:{page_number}"])
+    # OCR image regions that are substantial and have little or no native text.
+    width, height = float(native_page.width), float(native_page.height)
+    regions = []
+    for source_image in native_page.images:
+        try:
+            box = (max(0., float(source_image["x0"])), max(0., float(source_image["top"])),
+                   min(width, float(source_image["x1"])), min(height, float(source_image["bottom"])))
+        except (KeyError, TypeError, ValueError):
+            warnings.append(f"image_extent_unknown_page:{page_number}")
+            continue
+        area = max(0., box[2] - box[0]) * max(0., box[3] - box[1]) / max(1., width * height)
+        inside = [word for word in words if box[0] <= float(word["x0"]) < box[2]
+                  and box[1] <= float(word["top"]) < box[3]]
+        if area >= 0.03 and (not inside or corrupt or area >= 0.5 and len(inside) < 40):
+            regions.append((box, bool(inside)))
+    ocr_needed = bool(native_page.images and (not words or regions or coverage is None))
+    if not ocr_needed:
+        if native_page.images:
+            warnings.append(f"decorative_or_small_image_page:{page_number}")
+        if not native:
+            return PageResult([], "uncertain", None, [f"empty_text_page:{page_number}"], True)
+        return PageResult([ParsedBlock(native, "paragraph", {"format": "pdf", "page": page_number,
+                          "extraction_method": "native"})], "native", None, warnings, corrupt)
+    image = _render(rendered_document, page_number - 1)
+    try:
+        layout_warnings = _scan_layout_warnings(image, page_number) if not native else []
+        # For a mixed page, crop only non-text image regions to avoid duplicating
+        # surrounding native text. Full-page images with hidden text are compared.
+        items = []
+        targets = regions if words and regions else [((0., 0., width, height), bool(words))]
+        for box, overlaps in targets:
+            scale_x, scale_y = image.width / width, image.height / height
+            crop = image.crop((int(box[0] * scale_x), int(box[1] * scale_y),
+                               int(box[2] * scale_x), int(box[3] * scale_y)))
+            try:
+                recognized, confidence = _ocr(crop, language)
+            finally:
+                crop.close()
+            items.append((box, overlaps, recognized, confidence))
+    finally:
+        image.close()
+    warnings.extend(layout_warnings)
+    recognized = "\n".join(item[2] for item in items if item[2])
+    scores = [item[3] for item in items if item[3] is not None]
+    confidence = sum(scores) / len(scores) if scores else None
+    if not recognized:
+        return PageResult([ParsedBlock(native, "paragraph", {"format": "pdf", "page": page_number,
+                           "extraction_method": "native"})] if native else [],
+                          "uncertain", confidence, [f"unverified_image_page:{page_number}"], True)
+    if confidence is None or confidence < float(os.getenv("OCR_MIN_MEAN_CONFIDENCE", "45")):
+        warnings.append(f"low_ocr_confidence_page:{page_number}")
+    if corrupt:
+        return PageResult([ParsedBlock(recognized, "paragraph", {"format": "pdf", "page": page_number,
+                           "extraction_method": "ocr"})], "ocr", confidence, warnings, True)
+    if native:
+        # Avoid duplicate hidden text layers. A genuinely mixed page requires review of ordering.
+        simplified = lambda value: "".join(ch.lower() for ch in value if ch.isalnum())
+        if simplified(recognized) in simplified(native) or simplified(native) in simplified(recognized):
+            return PageResult([ParsedBlock(native, "paragraph", {"format": "pdf", "page": page_number,
+                              "extraction_method": "native"})], "native", confidence, warnings)
+        warnings.append(f"hybrid_reading_order_review_page:{page_number}")
+        native_top = min(float(word["top"]) for word in words)
+        native_bottom = max(float(word["bottom"]) for word in words)
+        positioned = [(native_top, ParsedBlock(native, "paragraph", {"format": "pdf",
+                        "page": page_number, "extraction_method": "native"}))]
+        positioned.extend((box[1], ParsedBlock(text, "paragraph", {"format": "pdf", "page": page_number,
+                           "bbox": list(box), "extraction_method": "ocr"}))
+                          for box, _, text, _ in items if text)
+        blocks = [block for _, block in sorted(positioned, key=lambda item: item[0])]
+        if any(overlaps or box[1] < native_bottom and box[3] > native_top
+               for box, overlaps, text, _ in items if text):
+            warnings.append(f"overlapping_text_layers_page:{page_number}")
+            return PageResult(blocks, "uncertain", confidence, warnings, True)
+        return PageResult(blocks, "hybrid", confidence, warnings, True)
+    blocks = [ParsedBlock(recognized, "paragraph", {"format": "pdf", "page": page_number,
+              "extraction_method": "ocr"})]
+    return PageResult(blocks, "ocr", confidence, warnings, bool(warnings))
+
+
+def open_documents(path: Path):
+    """Caller closes both handles after processing one page at a time."""
+    try:
+        native = pdfplumber.open(path)
+        rendered = pdfium.PdfDocument(str(path))
+    except Exception as exc:
+        raise ExtractionError("invalid_pdf", "PDF could not be opened") from exc
+    if len(native.pages) != len(rendered):
+        native.close()
+        rendered.close()
+        raise ExtractionError("incomplete_document", "PDF page counts disagree")
+    return native, rendered

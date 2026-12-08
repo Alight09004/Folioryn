@@ -10,6 +10,7 @@ from app.models.book import Book
 from app.services.book_processing import commit_changes, mark_book_failed
 from app.services.book_access import is_readable
 from app.services.retrieval import index_book, search_book
+from app.services.citation_provenance import locator_for_span
 from app.services.storage import upload_file
 
 
@@ -115,6 +116,10 @@ def search(
     results = search_book(**args)
     if not book_id:
         results = [item for item in results if item.get("book_id") and is_readable(db, item["book_id"])]
+    for item in results:
+        item["source_locator"] = locator_for_span(db, item["book_id"],
+            item.get("canonical_version"), item.get("source_start"),
+            item.get("source_end"), item.get("source_locator"))
     return {
         "query": q,
         "results": results,
