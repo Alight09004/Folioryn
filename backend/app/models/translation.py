@@ -22,6 +22,10 @@ class Chapter(Base):
     source_start: Mapped[int] = mapped_column(Integer, nullable=False)
     source_end: Mapped[int] = mapped_column(Integer, nullable=False)
     source_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_byte_start: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    source_byte_end: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    canonical_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    source_locator: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
@@ -35,6 +39,8 @@ class SourceUnit(Base):
     source_start: Mapped[int] = mapped_column(Integer, nullable=False)
     source_end: Mapped[int] = mapped_column(Integer, nullable=False)
     source_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    canonical_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    source_locator: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class ChapterSummary(Base):

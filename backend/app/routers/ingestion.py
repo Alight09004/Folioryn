@@ -1,0 +1,241 @@
+"""Private development ingestion API; D2 must add authentication and ownership."""
+
+import hashlib
+import json
+import os
+import tempfile
+import uuid
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, UploadFile
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.models import Book, Chapter, IngestionJob, SourceUnit
+from app.services.parsers.base import ExtractionError, sniff
+from app.services.source_access import chapter_text
+from app.services.storage import object_sha256, upload_stream
+
+
+def private_development_only():
+    if os.getenv("PHASE_D1_PRIVATE_ENABLED") != "1":
+        raise HTTPException(503, "Ingestion is disabled in this deployment")
+
+
+router = APIRouter(prefix="/ingestion", tags=["Universal Ingestion"],
+                   dependencies=[Depends(private_development_only)])
+FORMATS = {"txt": "text/plain", "epub": "application/epub+zip",
+           "pdf": "application/pdf", "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"}
+MAX_UPLOAD = int(os.getenv("D1_MAX_UPLOAD_BYTES", str(25 * 1024 * 1024)))
+TEMP_ROOT = Path(__file__).resolve().parents[2] / "data" / "ingestion_tmp"
+
+
+class JobOut(BaseModel):
+    id: str
+    book_id: str
+    status: str
+    stage: str
+    source_format: str
+    expected_sections: int
+    processed_sections: int
+    expected_chunks: int
+    indexed_chunks: int
+    extracted_characters: int
+    warnings: list[str]
+    error_code: str | None
+
+
+class ReviewDecision(BaseModel):
+    reason: str = Field(min_length=10, max_length=500)
+
+
+class SourceUnitOut(BaseModel):
+    id: str
+    ordinal: int
+    source_start: int
+    source_end: int
+    locator: dict | None
+
+
+class SourceOut(BaseModel):
+    book_id: str
+    chapter_id: str
+    chapter_ordinal: int
+    offset: int
+    total_characters: int
+    text: str
+    units: list[SourceUnitOut]
+
+
+def _out(job: IngestionJob) -> dict:
+    return {"id": job.id, "book_id": job.book_id, "status": job.status, "stage": job.stage,
+            "source_format": job.source_format, "expected_sections": job.expected_sections,
+            "processed_sections": job.processed_sections, "expected_chunks": job.expected_chunks,
+            "indexed_chunks": job.indexed_chunks, "extracted_characters": job.extracted_characters,
+            "warnings": json.loads(job.warnings_json), "error_code": job.error_code}
+
+
+def _job(db: Session, job_id: str) -> IngestionJob:
+    job = db.get(IngestionJob, job_id)
+    if not job:
+        raise HTTPException(404, "Ingestion job not found")
+    return job
+
+
+@router.post("/upload", status_code=202, response_model=JobOut)
+def upload(file: UploadFile = File(...), idempotency_key: str | None = Header(default=None, max_length=120),
+           db: Session = Depends(get_db)):
+    filename = file.filename or ""
+    if (not filename or len(filename) > 255 or Path(filename.replace("\\", "/")).name != filename
+            or any(ord(c) < 32 for c in filename)):
+        raise HTTPException(400, "Invalid filename")
+    extension = Path(filename).suffix.lower().lstrip(".")
+    if extension not in FORMATS:
+        raise HTTPException(400, "Supported formats: TXT, EPUB, PDF, DOCX")
+    TEMP_ROOT.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="folioryn-upload-", dir=TEMP_ROOT) as directory:
+        path = Path(directory) / "source"
+        digest = hashlib.sha256()
+        size = 0
+        try:
+            with path.open("wb") as stream:
+                while chunk := file.file.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > MAX_UPLOAD:
+                        raise HTTPException(413, "File exceeds configured upload limit")
+                    digest.update(chunk)
+                    stream.write(chunk)
+            if not size:
+                raise HTTPException(400, "File is empty")
+            try:
+                source_format = sniff(path, filename)
+            except ExtractionError as exc:
+                raise HTTPException(400, exc.code) from exc
+            original_hash = digest.hexdigest()
+            key = hashlib.sha256(idempotency_key.encode()).hexdigest() if idempotency_key else str(uuid.uuid4())
+            existing = db.scalar(select(IngestionJob).where(IngestionJob.request_key == key))
+            if existing:
+                if existing.original_sha256 != original_hash or existing.source_format != source_format:
+                    raise HTTPException(409, "Idempotency key belongs to another file")
+                if existing.stage != "upload" or existing.status != "failed":
+                    return _out(existing)
+                job = existing
+                book = db.get(Book, job.book_id)
+                book_id, storage_key = book.id, book.storage_key
+                job.status = "receiving"
+                job.error_code = None
+                book.status = "processing"
+            else:
+                book_id = str(uuid.uuid4())
+                storage_key = f"books/{book_id}/original.{source_format}"
+                book = Book(id=book_id, filename=filename, title=Path(filename).stem,
+                            storage_key=storage_key, size_bytes=size, status="processing",
+                            source_format=source_format, original_sha256=original_hash,
+                            extraction_status="pending")
+                job = IngestionJob(id=str(uuid.uuid4()), book_id=book_id, request_key=key,
+                    source_format=source_format, original_sha256=original_hash,
+                    canonical_version=hashlib.sha256((original_hash + ":d1-nfc-v1").encode()).hexdigest(),
+                    status="receiving", stage="upload", desired_state="run", lease_generation=0,
+                    attempts=0, max_attempts=3, expected_sections=0, processed_sections=0,
+                    expected_chunks=0, indexed_chunks=0, extracted_characters=0,
+                    warning_count=0, warnings_json="[]")
+                db.add(book)
+                db.add(job)
+            try:
+                db.commit()
+            except IntegrityError as exc:
+                db.rollback()
+                raise HTTPException(409, "Upload request conflicts with an existing job") from exc
+            try:
+                with path.open("rb") as stream:
+                    upload_stream(stream, storage_key, FORMATS[source_format], original_hash)
+                if object_sha256(storage_key) != original_hash:
+                    raise HTTPException(502, "Uploaded source could not be verified")
+                job.stage = "parse"
+                job.status = "queued"
+                db.commit()
+            except Exception as exc:
+                db.rollback()
+                persisted = db.get(IngestionJob, job.id)
+                if persisted and persisted.status == "receiving":
+                    persisted.status = "failed"
+                    persisted.error_code = "upload_unavailable"
+                    db.get(Book, book_id).status = "failed"
+                    try:
+                        db.commit()
+                    except Exception:
+                        db.rollback()
+                raise HTTPException(502, f"Source upload was not confirmed; job {job.id} requires reconciliation") from exc
+            return _out(job)
+        finally:
+            file.file.close()
+
+
+@router.get("/jobs/{job_id}", response_model=JobOut)
+def get_job(job_id: str, db: Session = Depends(get_db)):
+    return _out(_job(db, job_id))
+
+
+@router.post("/jobs/{job_id}/retry", response_model=JobOut)
+def retry(job_id: str, db: Session = Depends(get_db)):
+    job = _job(db, job_id)
+    if job.status not in {"failed", "waiting_retry"} or job.attempts >= job.max_attempts or job.stage == "upload":
+        raise HTTPException(409, "Job cannot be retried")
+    job.status = "queued"
+    job.error_code = None
+    job.next_attempt_at = None
+    db.get(Book, job.book_id).status = "processing"
+    db.commit()
+    return _out(job)
+
+
+@router.post("/jobs/{job_id}/cancel", response_model=JobOut)
+def cancel(job_id: str, db: Session = Depends(get_db)):
+    job = _job(db, job_id)
+    if job.status in {"ready", "canceled"}:
+        raise HTTPException(409, "Job cannot be canceled")
+    job.desired_state = "cancel"
+    if job.status != "running":
+        job.status = "canceled"
+        db.get(Book, job.book_id).status = "canceled"
+    db.commit()
+    return _out(job)
+
+
+@router.post("/jobs/{job_id}/accept-review", response_model=JobOut)
+def accept_review(job_id: str, body: ReviewDecision, db: Session = Depends(get_db)):
+    job = _job(db, job_id)
+    if job.status != "needs_review":
+        raise HTTPException(409, "Job is not awaiting extraction review")
+    warnings = json.loads(job.warnings_json)
+    warnings.append("human_review_accepted:" + body.reason[:200])
+    job.warnings_json = json.dumps(warnings)
+    job.status = "queued"
+    job.stage = "index"
+    db.get(Book, job.book_id).extraction_status = "reviewed"
+    db.commit()
+    return _out(job)
+
+
+@router.get("/books/{book_id}/chapters/{chapter_id}/source", response_model=SourceOut)
+def source(book_id: str, chapter_id: str, offset: int = Query(default=0, ge=0),
+           limit: int = Query(default=5000, ge=1, le=5000), db: Session = Depends(get_db)):
+    book = db.get(Book, book_id)
+    chapter = db.get(Chapter, chapter_id)
+    if not book or not chapter or chapter.book_id != book_id:
+        raise HTTPException(404, "Chapter not found")
+    if book.status != "ready":
+        raise HTTPException(409, "Book is not ready")
+    text = chapter_text(book, chapter)
+    units = db.scalars(select(SourceUnit).where(SourceUnit.chapter_id == chapter_id)
+                       .order_by(SourceUnit.ordinal)).all()
+    return {"book_id": book_id, "chapter_id": chapter_id, "chapter_ordinal": chapter.ordinal,
+            "offset": offset, "total_characters": len(text), "text": text[offset:offset + limit],
+            "units": [{"id": u.id, "ordinal": u.ordinal,
+                       "source_start": u.source_start, "source_end": u.source_end,
+                       "locator": json.loads(u.source_locator) if u.source_locator else None}
+                      for u in units if u.source_start < chapter.source_start + offset + limit and
+                      u.source_end > chapter.source_start + offset]}

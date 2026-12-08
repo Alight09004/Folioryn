@@ -76,51 +76,37 @@ def index_book(filename: str, text: str, book_id: str | None = None) -> dict:
     if not chunks:
         raise HTTPException(400, "Document is empty")
 
-    # Limit the Day 2 experiment to avoid excessive API usage
-    if len(chunks) > 50:
-        raise HTTPException(
-            413,
-            "Day 2 demo supports up to 50 chunks per book",
-        )
-
     # Legacy /books/index callers may omit the ID; managed uploads supply it.
     book_id = book_id or str(uuid.uuid4())
 
-    vectors = embed_texts([chunk.text for chunk in chunks])
-
     ensure_collection()
 
-    points = []
-
-    for chunk, vector in zip(chunks, vectors):
-        points.append(
-            models.PointStruct(
-                id=str(uuid.uuid4()),
-                vector=vector,
-                payload={
-                    "book_id": book_id,
-                    "filename": filename,
-                    "chapter": chunk.chapter,
-                    "chunk_index": chunk.chunk_index,
-                    "start": chunk.start,
-                    "end": chunk.end,
-                    "text": chunk.text,
-                },
-            )
-        )
-
     client = get_qdrant_client()
-    client.upsert(
-        collection_name=COLLECTION,
-        points=points,
-        wait=True,
-    )
+    indexed = 0
+    for start in range(0, len(chunks), 64):
+        batch = chunks[start:start + 64]
+        vectors = embed_texts([chunk.text for chunk in batch])
+        if len(vectors) != len(batch):
+            raise RuntimeError("Embedding batch size mismatch")
+        points = [
+            models.PointStruct(
+                id=str(uuid.uuid5(uuid.NAMESPACE_URL,
+                    f"folioryn:{book_id}:legacy:{chunk.chapter}:{chunk.chunk_index}")),
+                vector=vector,
+                payload={"book_id": book_id, "filename": filename, "chapter": chunk.chapter,
+                         "chunk_index": chunk.chunk_index, "start": chunk.start,
+                         "end": chunk.end, "text": chunk.text},
+            )
+            for chunk, vector in zip(batch, vectors)
+        ]
+        client.upsert(collection_name=COLLECTION, points=points, wait=True)
+        indexed += len(points)
 
     return {
         "book_id": book_id,
         "filename": filename,
         "chapters": len(set(c.chapter for c in chunks)),
-        "chunks_indexed": len(points),
+        "chunks_indexed": indexed,
         "embedding_model": MODEL_NAME,
     }
 
@@ -131,47 +117,35 @@ def search_book(
     limit: int = 5,
 ) -> list[dict]:
     client = get_qdrant_client()
-    target_collection = COLLECTION
-    if not client.collection_exists(target_collection):
-        if client.collection_exists(LEGACY_COLLECTION):
-            target_collection = LEGACY_COLLECTION
-        else:
-            return []
-
+    collections = [name for name in (COLLECTION, LEGACY_COLLECTION) if client.collection_exists(name)]
+    if not collections:
+        return []
     query_vector = embed_texts([question])[0]
-
     query_filter = None
-
     if book_id:
-        query_filter = models.Filter(
-            must=[
-                models.FieldCondition(
-                    key="book_id",
-                    match=models.MatchValue(value=book_id),
-                )
-            ]
-        )
-
-    response = client.query_points(
-        collection_name=target_collection,
-        query=query_vector,
-        query_filter=query_filter,
-        limit=limit,
-        with_payload=True,
-    )
-
+        query_filter = models.Filter(must=[models.FieldCondition(
+            key="book_id", match=models.MatchValue(value=book_id))])
     results = []
-
-    for point in response.points:
-        payload = point.payload or {}
-
-        results.append({
-            "score": round(float(point.score), 4),
-            "book_id": payload.get("book_id"),
-            "filename": payload.get("filename"),
-            "chapter": payload.get("chapter"),
-            "chunk_index": payload.get("chunk_index"),
-            "text": payload.get("text"),
-        })
-
-    return results
+    seen = set()
+    for name in collections:
+        response = client.query_points(collection_name=name, query=query_vector,
+            query_filter=query_filter, limit=limit, with_payload=True)
+        for point in response.points:
+            payload = point.payload or {}
+            identity = (payload.get("book_id"), payload.get("chapter"),
+                        payload.get("chunk_index"), payload.get("text"))
+            if identity in seen:
+                continue
+            seen.add(identity)
+            results.append({
+                "score": round(float(point.score), 4), "book_id": payload.get("book_id"),
+                "filename": payload.get("filename"), "chapter": payload.get("chapter"),
+                "chunk_index": payload.get("chunk_index"), "text": payload.get("text"),
+                "source_start": payload.get("source_start", payload.get("start")),
+                "source_end": payload.get("source_end", payload.get("end")),
+                "chapter_id": payload.get("chapter_id"),
+                "source_unit_ids": payload.get("source_unit_ids", []),
+                "canonical_version": payload.get("canonical_version"),
+                "source_locator": payload.get("source_locator"),
+            })
+    return sorted(results, key=lambda item: item["score"], reverse=True)[:limit]

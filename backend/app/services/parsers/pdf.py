@@ -1,0 +1,142 @@
+"""Text-PDF extraction with page anchors and conservative layout warnings."""
+
+from collections import Counter
+from pathlib import Path
+import os
+import time
+
+import pdfplumber
+
+from .base import Extraction, ExtractionError, ParsedBlock
+
+
+def _image_coverage(page) -> float | None:
+    """Conservative geometry signal, not an OCR or text-presence test."""
+    images = page.images
+    if not images:
+        return 0.0
+    width, height = float(getattr(page, "width", 0)), float(getattr(page, "height", 0))
+    if width <= 0 or height <= 0:
+        return None
+    covered = 0.0
+    for image in images:
+        try:
+            x0, x1 = float(image["x0"]), float(image["x1"])
+            top = float(image.get("top", image.get("y0")))
+            bottom = float(image.get("bottom", image.get("y1")))
+        except (KeyError, TypeError, ValueError):
+            return None
+        left, right = max(0, x0), min(width, x1)
+        upper, lower = max(0, top), min(height, bottom)
+        covered += max(0, right - left) * max(0, lower - upper)
+    # Overlapping images can overcount. This remains a review signal only.
+    return min(1.0, covered / (width * height))
+
+
+def extract(path: Path, max_pages: int = 1000, progress=None) -> Extraction:
+    deadline = time.monotonic() + int(os.getenv("D1_MAX_STAGE_SECONDS", "3600"))
+    try:
+        pdf = pdfplumber.open(path)
+    except Exception as exc:
+        code = "encrypted_document" if "password" in str(exc).lower() else "invalid_pdf"
+        raise ExtractionError(code, "PDF cannot be opened without unsupported processing") from exc
+    blocks = []
+    warnings = []
+    scanned = 0
+    uncertain = False
+    total_words = 0
+    page_lines = []
+    try:
+        if len(pdf.pages) > max_pages:
+            raise ExtractionError("resource_limit", "PDF has too many pages")
+        for page_number, page in enumerate(pdf.pages, 1):
+            if time.monotonic() > deadline:
+                raise ExtractionError("resource_limit", "PDF processing time limit exceeded")
+            try:
+                words = page.extract_words(x_tolerance=2, y_tolerance=3)
+                total_words += len(words)
+                if len(words) > 20000 or total_words > int(os.getenv("D1_MAX_PDF_WORDS", "1000000")):
+                    raise ExtractionError("resource_limit", "PDF page has excessive text geometry")
+                if not words:
+                    if page.images:
+                        scanned += 1
+                        warnings.append(f"ocr_required_page:{page_number}")
+                    else:
+                        warnings.append(f"blank_page:{page_number}")
+                    page_lines.append([])
+                    continue
+                coverage = _image_coverage(page)
+                if page.images:
+                    if coverage is None:
+                        warnings.append(f"image_extent_unknown_page:{page_number}")
+                        uncertain = True
+                    elif coverage >= 0.75 and len(words) <= 30:
+                        scanned += 1
+                        warnings.append(f"mixed_ocr_required_page:{page_number}")
+                    elif coverage >= 0.50 or (coverage >= 0.25 and len(words) <= 80):
+                        warnings.append(f"mixed_image_text_review_page:{page_number}")
+                        uncertain = True
+                mid = page.width / 2
+                left = [w for w in words if float(w["x1"]) < mid - 15]
+                right = [w for w in words if float(w["x0"]) > mid + 15]
+                center = [w for w in words if float(w["x0"]) <= mid + 15 and float(w["x1"]) >= mid - 15]
+                columns = bool(left and right and min(len(left), len(right)) > len(words) * 0.2
+                               and len(center) < len(words) * 0.03)
+                if columns:
+                    warnings.append(f"two_column_layout_page:{page_number}")
+                    ordered = [(w, 0) for w in sorted(left, key=lambda w: (round(float(w["top"]) / 4), float(w["x0"])))]
+                    ordered += [(w, 1) for w in sorted(right, key=lambda w: (round(float(w["top"]) / 4), float(w["x0"])))]
+                    if len(ordered) < len(words) * 0.95:
+                        warnings.append(f"ambiguous_reading_order_page:{page_number}")
+                else:
+                    ordered = [(w, 0) for w in sorted(words, key=lambda w: (round(float(w["top"]) / 4), float(w["x0"])))]
+                # Group visual lines, then join contiguous lines into paragraphs.
+                lines = []
+                for word, column in ordered:
+                    top = float(word["top"])
+                    if not lines or abs(top - lines[-1][0]) > 3 or column != lines[-1][4]:
+                        lines.append([top, [word["text"]], float(word["x0"]), float(word["bottom"]), column])
+                    else:
+                        lines[-1][1].append(word["text"])
+                        lines[-1][3] = max(lines[-1][3], float(word["bottom"]))
+                page_lines.append([(top, " ".join(text), x0, bottom, col) for top, text, x0, bottom, col in lines])
+            finally:
+                page.close()
+            if progress and (page_number % 10 == 0 or page_number == len(pdf.pages)):
+                progress(page_number, len(pdf.pages))
+        if scanned:
+            raise ExtractionError("ocr_required", "PDF contains image-only pages requiring OCR")
+        top_counter = Counter(lines[0][1] for lines in page_lines if lines)
+        bottom_counter = Counter(lines[-1][1] for lines in page_lines if lines)
+        repeat_threshold = max(3, len(page_lines) // 2)
+        for page_number, lines in enumerate(page_lines, 1):
+            paragraph = []
+            last_bottom = None
+            last_column = None
+            def flush():
+                if paragraph:
+                    text = " ".join(item[1] for item in paragraph).strip()
+                    blocks.append(ParsedBlock(text, "paragraph",
+                        {"format": "pdf", "page": page_number,
+                         "bbox": [paragraph[0][2], paragraph[0][0], paragraph[-1][2], paragraph[-1][3]]}))
+                    paragraph.clear()
+            for line_number, line in enumerate(lines):
+                top, text, x0, bottom, column = line
+                if (line_number == 0 and top_counter[text] >= repeat_threshold) or (
+                    line_number == len(lines) - 1 and bottom_counter[text] >= repeat_threshold
+                ):
+                    flush()
+                    warnings.append(f"repeated_running_text_page:{page_number}")
+                    continue
+                if last_bottom is not None and (top - last_bottom > 12 or column != last_column):
+                    flush()
+                paragraph.append(line)
+                last_bottom = bottom
+                last_column = column
+            flush()
+        if not blocks:
+            raise ExtractionError("empty_document", "PDF has no extractable text")
+        severe = uncertain or any(w.startswith("ambiguous_reading_order") for w in warnings)
+        return Extraction(blocks, len(pdf.pages), len(page_lines), warnings, severe)
+    finally:
+        pdf.close()

@@ -1,0 +1,120 @@
+"""Deterministic canonical text, chapter/unit spans, and retrieval windows."""
+
+import hashlib
+import json
+import unicodedata
+import uuid
+from dataclasses import dataclass
+
+from app.services.parsers.base import Extraction, ExtractionError
+
+VERSION = "d1-nfc-v1"
+
+
+def sha(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def stable(book_id: str, *parts: object) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, "folioryn:" + book_id + ":" + ":".join(map(str, parts))))
+
+
+@dataclass
+class Canonical:
+    text: str
+    blocks: list[dict]
+    chapters: list[dict]
+    units: list[dict]
+    chunks: list[dict]
+    version: str
+    digest: str
+
+
+def build(book_id: str, source_hash: str, extracted: Extraction,
+          max_chars: int = 10_000_000, max_unit_chars: int = 1800) -> Canonical:
+    version = sha(source_hash + ":" + VERSION)
+    parts = []
+    blocks = []
+    char_pos = byte_pos = 0
+    for ordinal, block in enumerate(extracted.blocks, 1):
+        content = unicodedata.normalize("NFC", block.text).strip()
+        if not content:
+            continue
+        if parts:
+            parts.append("\n\n")
+            char_pos += 2
+            byte_pos += 2
+        start, byte_start = char_pos, byte_pos
+        parts.append(content)
+        char_pos += len(content)
+        byte_pos += len(content.encode("utf-8"))
+        if char_pos > max_chars or len(blocks) >= 100000:
+            raise ExtractionError("resource_limit", "Extracted document exceeds configured text limits")
+        blocks.append({"id": stable(book_id, version, "block", ordinal), "ordinal": ordinal,
+            "kind": block.kind, "start": start, "end": char_pos,
+            "byte_start": byte_start, "byte_end": byte_pos, "hash": sha(content),
+            "locator": block.locator, "formatting": block.formatting})
+    text = "".join(parts)
+    if not text.strip():
+        raise ExtractionError("empty_document", "Document has no normalized text")
+    chapters = []
+    for block in blocks:
+        if not chapters or block["kind"] == "heading" and chapters[-1]["blocks"] or (
+            block["end"] - chapters[-1]["start"] > 30000 and chapters[-1]["blocks"]):
+            chapters.append({"ordinal": len(chapters) + 1, "start": block["start"],
+                "end": block["end"], "byte_start": block["byte_start"],
+                "byte_end": block["byte_end"], "title": "", "blocks": []})
+        current = chapters[-1]
+        current["blocks"].append(block)
+        current["end"] = block["end"]
+        current["byte_end"] = block["byte_end"]
+        if block["kind"] == "heading" and not current["title"]:
+            current["title"] = text[block["start"]:block["end"]][:255]
+    units = []
+    chunks = []
+    for chapter in chapters:
+        chapter["title"] = chapter["title"] or f"Section {chapter['ordinal']}"
+        chapter["id"] = stable(book_id, version, "chapter", chapter["ordinal"], chapter["start"])
+        chapter["hash"] = sha(text[chapter["start"]:chapter["end"]])
+        chapter["locator"] = chapter["blocks"][0]["locator"]
+        cursor = chapter["start"]
+        unit_number = 0
+        while cursor < chapter["end"]:
+            stop = min(cursor + max_unit_chars, chapter["end"])
+            if stop < chapter["end"]:
+                boundary = text.rfind("\n\n", cursor + max_unit_chars // 2, stop)
+                if boundary > cursor:
+                    stop = boundary + 2
+                else:
+                    boundary = text.rfind(" ", cursor + max_unit_chars // 2, stop)
+                    if boundary > cursor:
+                        stop = boundary + 1
+            if stop <= cursor:
+                raise ExtractionError("segmentation_failed", "Cannot segment document")
+            if text[cursor:stop].strip():
+                unit_number += 1
+                locator = next((b["locator"] for b in chapter["blocks"] if b["start"] <= cursor < b["end"]),
+                               chapter["locator"])
+                units.append({"id": stable(book_id, version, "unit", chapter["ordinal"], unit_number, cursor),
+                    "chapter_id": chapter["id"], "ordinal": unit_number, "start": cursor,
+                    "end": stop, "hash": sha(text[cursor:stop]), "locator": locator})
+            cursor = stop
+        cursor = chapter["start"]
+        while cursor < chapter["end"]:
+            stop = min(cursor + 900, chapter["end"])
+            if text[cursor:stop].strip():
+                ordinal = len(chunks) + 1
+                chunk_id = stable(book_id, version, "chunk", ordinal, cursor, sha(text[cursor:stop]))
+                chunks.append({"id": chunk_id, "ordinal": ordinal, "chapter_id": chapter["id"],
+                    "start": cursor, "end": stop, "hash": sha(text[cursor:stop]),
+                    "locator": next((b["locator"] for b in chapter["blocks"] if b["start"] <= cursor < b["end"]),
+                                    chapter["locator"]),
+                    "unit_ids": [u["id"] for u in units if u["chapter_id"] == chapter["id"] and
+                                 u["start"] < stop and u["end"] > cursor]})
+            if stop == chapter["end"]:
+                break
+            cursor = stop - 120
+        del chapter["blocks"]
+    if not chunks or not units:
+        raise ExtractionError("incomplete_document", "Document has no translation or retrieval units")
+    return Canonical(text, blocks, chapters, units, chunks, version, sha(text))
