@@ -18,6 +18,16 @@ Giới hạn mặc định: PDF 1000 trang, upload 25 MiB, canonical 10 triệu 
 
 PDF parsing và Tesseract native chưa chạy trong sandbox OS chuyên dụng; giới hạn tài nguyên không thay thế sandbox. Page checkpoint chỉ có trên PostgreSQL, artifact nguyên bản/normalized/trang ở storage riêng tư. Mô hình DB vẫn lắp canonical/chunk trong RAM với quota; benchmark real 56 trang ở `PROJECT_STATE.md`. Chưa có benchmark 300–500 trang scan, OCR CJK, hoặc review UI theo từng trang. Không dùng OCR qua cloud.
 
+## Translation reliability: Gemini ưu tiên, handoff có xác nhận
+
+Job mới chọn Gemini theo `TRANSLATION_JOB_PROVIDER=gemini` (mặc định). `LLM_PROVIDER` vẫn điều khiển các đường gọi cũ; job đã tồn tại giữ provider/model ban đầu. API chỉ tạo job Gemini khi có khóa, đơn giá ước tính và giới hạn chi phí được cấu hình; không tự gọi Gemini khi tạo job. Worker đặt reservation request/token/cost trước cuộc gọi và giữ reservation khi timeout hoặc kết quả không rõ. Số token provider báo cáo được trình bày riêng. Hạn mức job và tài khoản cộng dồn qua mọi provider segment.
+
+Lỗi provider tạm thời được thử lại hữu hạn theo thời gian chờ; chỉ lỗi Gemini phù hợp sau khi hết retry mới tạo `translation_fallback_proposals`. Owner có thể chọn **Chuyển sang Ollama** hoặc **Chờ Gemini**. Hành động approve kiểm tra model Ollama cục bộ bằng nội dung synthetic ngoài transaction, rồi transaction khóa job, so khớp proposal/generation/source hash, vô hiệu lease cũ và thêm `translation_provider_segments` mới. Không gọi Ollama tự động. Worker cũ không thể lưu response sau handoff vì lease token và execution generation đã đổi. Revision đã hoàn thành và bản sửa của người dùng được giữ nguyên. Handoff tiếp tục từ unit chưa hợp lệ; mỗi revision vẫn có provider/model/fingerprint riêng.
+
+Context của mỗi unit được lắp từ approved memory theo mốc chương, recap chương trước, style tối đa 500 ký tự và một cặp source/translation trước đó khi còn trong ngân sách context. Đây là context được dựng lại từ dữ liệu đã lưu, không phải trạng thái nội bộ chuyển giữa Gemini và Ollama. Batching giới hạn theo context và giảm khi output không hợp lệ. Validator kiểm tra JSON, schema, thứ tự/ID, đoạn rỗng, thuật ngữ khóa và độ dài bất thường; không chứng minh chất lượng văn học. API hiển thị mã lỗi an toàn và chỉ số reserved/reported/unknown, không trả raw prompt hoặc response.
+
+Migrations additive `0009_translation_reliability` và `0010_translation_style` nối sau 0008. Neon Dev đã được nâng cấp; Neon Primary chưa được áp dụng trong đợt này. Worker cũ và API cũ phải cùng nâng cấp code/migration trước khi chạy job mới. Giá Gemini thực tế và hard cap phải được admin kiểm tra khi vận hành. Không có exactly-once external LLM call: crash sau response trước commit có thể gọi lại, nhưng fencing và fingerprint ngăn nhận hai machine revision trùng input.
+
 ## Ranh giới hiện tại
 
 Đây là private development MVP. Authentication chưa có email verification/account recovery/rate limiting; chưa có public deployment gate. PDF reading order và chất lượng OCR là giới hạn extraction. Qdrant embedded phù hợp dev, không phải bằng chứng tải đồng thời lớn. API và worker đồng bộ qua DB, không Redis/Celery. Quality evaluation thực với nhiều chương và reviewer người vẫn cần làm.

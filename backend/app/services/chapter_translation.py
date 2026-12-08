@@ -160,8 +160,11 @@ def memory_for(db: Session, book_id: str, chapter_ordinal: int, source: str, lan
     return lines, snapshot, [t for t in terms if t.locked]
 
 
-def provider_config() -> tuple[str, str]:
-    provider = os.getenv("LLM_PROVIDER", "ollama").strip().lower()
+def provider_config(for_job: bool = False) -> tuple[str, str]:
+    # Chat and the legacy chapter endpoint retain their configured provider.
+    # Durable book jobs are Gemini-first; existing rows remain pinned.
+    provider = os.getenv("TRANSLATION_JOB_PROVIDER", "gemini") if for_job else os.getenv("LLM_PROVIDER", "ollama")
+    provider = provider.strip().lower()
     if provider == "gemini":
         return provider, os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
     if provider == "ollama":

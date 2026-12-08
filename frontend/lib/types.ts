@@ -25,9 +25,16 @@ export type ReaderPage = {
 };
 export type TranslationJob = {
   id: string; book_id: string; target_language: string; status: string;
+  provider: string; model: string;
   completed_units: number; total_units: number; stale_units: number;
   requests_used: number; max_requests: number; tokens_used: number;
-  max_tokens: number; error_code: string | null;
+  max_tokens: number; error_code: string | null; error_detail?: string | null;
+  cost_used_microusd?: number; max_cost_microusd?: number;
+  retry_eligible?: boolean; next_attempt_at?: string | null;
+  reported_tokens?: number; unknown_reserved_tokens?: number;
+  remaining_requests?: number; remaining_tokens?: number;
+  fallback_proposal?: {id: string; provider: string; model: string; expires_at: string} | null;
+  provider_history?: {provider: string; model: string}[];
 };
 export type Glossary = {
   id: string; source_term: string; translation: string; target_language: string;

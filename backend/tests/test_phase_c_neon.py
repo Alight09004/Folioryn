@@ -12,6 +12,7 @@ from app.models import (Book, Chapter, SourceUnit, ChapterSummary, ChapterSummar
                         TranslationRun, TranslationRevision, TranslationJob, TranslationAttempt,
                         TranslationProposal, TranslationStaleUnit, GlossaryEntry, GlossaryRevision,
                         CharacterFact, CharacterFactRevision)
+from app.models.translation import TranslationFallbackProposal, TranslationProviderSegment
 from app.services import chapter_translation as chapter_service
 from app.services import translation_worker as worker
 from app.services.translation_jobs import create_job
@@ -40,6 +41,7 @@ def test_isolated_neon_claim_recovery_and_completion(monkeypatch):
         RecapResult(summary="Cited recap", source_unit_ids=[unit_id for unit_id, _ in passages],
                     input_tokens=10, output_tokens=10))
     monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    monkeypatch.setenv("TRANSLATION_JOB_PROVIDER", "ollama")
     monkeypatch.setenv("LLM_MODEL", "phase-c-test-model")
     with engine.connect() as conn:
         assert inspect(conn).has_table("translation_jobs")
@@ -53,7 +55,7 @@ def test_isolated_neon_claim_recovery_and_completion(monkeypatch):
                 cost_rate_microusd_per_million=0, max_batch_units=2, max_attempts=3)
             job_id = job.id
         with ThreadPoolExecutor(max_workers=2) as pool:
-            claims = list(pool.map(lambda owner: worker.claim(factory, owner), ("worker-a", "worker-b")))
+            claims = list(pool.map(lambda owner: worker.claim(factory, owner, job_id), ("worker-a", "worker-b")))
         accepted = [claim for claim in claims if claim is not None]
         assert len(accepted) == 1
         old = accepted[0]
@@ -61,7 +63,7 @@ def test_isolated_neon_claim_recovery_and_completion(monkeypatch):
             job = db.get(TranslationJob, job_id)
             job.lease_expires_at = worker.db_now(db) - timedelta(seconds=1)
             db.commit()
-        new = worker.claim(factory, "worker-restart")
+        new = worker.claim(factory, "worker-restart", job_id)
         assert new and new[1] != old[1]
         with factory() as db:
             assert worker.owns(db, job_id, old[1]) is None
@@ -71,10 +73,10 @@ def test_isolated_neon_claim_recovery_and_completion(monkeypatch):
             with factory() as db:
                 if db.get(TranslationJob, job_id).status == "completed":
                     break
-            worker.run_once(factory, "worker-restart")
+            worker.run_once(factory, "worker-restart", job_id)
         with factory() as db:
             job = db.get(TranslationJob, job_id)
-            assert job.status == "completed"
+            assert job.status == "completed", (job.error_code, job.error_detail, job.requests_used)
             assert job.completed_units == job.total_units == 2
             rows = db.scalars(select(TranslationRevision).where(TranslationRevision.job_id == job_id)).all()
             assert len(rows) == len({(r.unit_id, r.input_fingerprint) for r in rows}) == 2
@@ -89,6 +91,8 @@ def test_isolated_neon_claim_recovery_and_completion(monkeypatch):
             db.execute(delete(TranslationStaleUnit).where(TranslationStaleUnit.job_id.in_(job_ids)))
             db.execute(delete(TranslationAttempt).where(TranslationAttempt.job_id.in_(job_ids)))
             db.execute(delete(TranslationProposal).where(TranslationProposal.job_id.in_(job_ids)))
+            db.execute(delete(TranslationFallbackProposal).where(TranslationFallbackProposal.job_id.in_(job_ids)))
+            db.execute(delete(TranslationProviderSegment).where(TranslationProviderSegment.job_id.in_(job_ids)))
             db.execute(delete(TranslationRevision).where(TranslationRevision.unit_id.in_(unit_ids)))
             db.execute(delete(TranslationJob).where(TranslationJob.id.in_(job_ids)))
             db.execute(delete(TranslationRun).where(TranslationRun.chapter_id.in_(chapter_ids)))

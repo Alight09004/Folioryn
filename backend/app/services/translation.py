@@ -1,4 +1,5 @@
 import os
+import json
 from pathlib import Path
 from dotenv import load_dotenv
 from fastapi import HTTPException
@@ -28,6 +29,38 @@ class ProviderBatchResult(BaseModel):
     translations: list[UnitTranslation]
     input_tokens: int | None = None
     output_tokens: int | None = None
+
+
+class ProviderOutputError(ValueError):
+    """A safe, bounded validation code; never contains model output or source text."""
+
+    def __init__(self, code: str):
+        self.code = code
+        super().__init__(code)
+
+
+def _parse_units(raw: str, expected: list[str]) -> list[UnitTranslation]:
+    from pydantic import ValidationError
+    try:
+        value = json.loads(raw)
+    except (ValueError, TypeError) as exc:
+        raise ProviderOutputError("invalid_json") from exc
+    try:
+        items = BatchTranslation.model_validate(value).translations
+    except ValidationError as exc:
+        raise ProviderOutputError("schema_mismatch") from exc
+    actual = [item.unit_id for item in items]
+    if len(set(actual)) != len(actual):
+        raise ProviderOutputError("duplicate_unit_ids")
+    if set(actual) - set(expected):
+        raise ProviderOutputError("unexpected_unit_ids")
+    if set(expected) - set(actual):
+        raise ProviderOutputError("missing_unit_ids")
+    if actual != expected:
+        raise ProviderOutputError("wrong_unit_order")
+    if any(not item.translated_text.strip() for item in items):
+        raise ProviderOutputError("empty_translation")
+    return items
 
 
 class MemorySuggestion(BaseModel):
@@ -116,7 +149,8 @@ def translate_text(
 
 
 def translate_units(units: list[tuple[str, str]], target_lang: str, context: str,
-                    provider: str, model: str, max_output_tokens: int = 2048) -> ProviderBatchResult:
+                    provider: str, model: str, max_output_tokens: int = 2048,
+                    timeout_seconds: int = 120) -> ProviderBatchResult:
     """Provider call with ordered ID-bound output; usage is None if unavailable."""
     import json
 
@@ -135,38 +169,35 @@ def translate_units(units: list[tuple[str, str]], target_lang: str, context: str
             raise HTTPException(503, "GEMINI_API_KEY is not configured")
         from google import genai
         from google.genai import types
-        client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=30000))
+        client = genai.Client(api_key=key, http_options=types.HttpOptions(
+            timeout=30000, retry_options=types.HttpRetryOptions(attempts=1)))
         try:
             response = client.models.generate_content(
                 model=model, contents=prompt,
                 config=types.GenerateContentConfig(system_instruction=instruction,
                     response_mime_type="application/json", response_schema=BatchTranslation,
                     max_output_tokens=max_output_tokens, temperature=0.3))
-            parsed = BatchTranslation.model_validate_json(response.text or "{}")
+            parsed = _parse_units(response.text or "", [key for key, _ in units])
             usage = getattr(response, "usage_metadata", None)
             result = ProviderBatchResult(
-                translations=parsed.translations,
+                translations=parsed,
                 input_tokens=getattr(usage, "prompt_token_count", None),
                 output_tokens=getattr(usage, "candidates_token_count", None))
         finally:
             client.close()
     elif provider == "ollama":
         from ollama import Client as OllamaClient
-        response = OllamaClient(host=os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434"), timeout=120).chat(
+        response = OllamaClient(host=os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434"), timeout=timeout_seconds).chat(
             model=model, messages=[{"role": "system", "content": instruction},
                                    {"role": "user", "content": prompt}],
             format=BatchTranslation.model_json_schema(),
-            options={"temperature": 0.3, "num_ctx": 4096, "num_predict": max_output_tokens})
-        parsed = BatchTranslation.model_validate_json(response.message.content or "{}")
-        result = ProviderBatchResult(translations=parsed.translations,
+            options={"temperature": 0.3, "num_ctx": int(os.getenv("OLLAMA_TRANSLATION_NUM_CTX", "4096")), "num_predict": max_output_tokens})
+        parsed = _parse_units(response.message.content or "", [key for key, _ in units])
+        result = ProviderBatchResult(translations=parsed,
                                      input_tokens=getattr(response, "prompt_eval_count", None),
                                      output_tokens=getattr(response, "eval_count", None))
     else:
         raise HTTPException(503, "Translation provider is not supported")
-    if [item.unit_id for item in result.translations] != [key for key, _ in units]:
-        raise ValueError("Batch output IDs or order do not match source units")
-    if any(not item.translated_text.strip() for item in result.translations):
-        raise ValueError("Batch output contains empty translation")
     return result
 
 
@@ -193,7 +224,8 @@ def generate_recap(passages: list[tuple[str, str]], previous_summary: str,
             raise HTTPException(503, "GEMINI_API_KEY is not configured")
         from google import genai
         from google.genai import types
-        client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=30000))
+        client = genai.Client(api_key=key, http_options=types.HttpOptions(
+            timeout=30000, retry_options=types.HttpRetryOptions(attempts=1)))
         try:
             response = client.models.generate_content(model=model, contents=prompt,
                 config=types.GenerateContentConfig(system_instruction=instruction,
@@ -212,7 +244,7 @@ def generate_recap(passages: list[tuple[str, str]], previous_summary: str,
             model=model, messages=[{"role": "system", "content": instruction},
                                    {"role": "user", "content": prompt}],
             format=RecapWire.model_json_schema(),
-            options={"temperature": 0.1, "num_ctx": 4096, "num_predict": max_output_tokens})
+            options={"temperature": 0.1, "num_ctx": int(os.getenv("OLLAMA_TRANSLATION_NUM_CTX", "4096")), "num_predict": max_output_tokens})
         parsed = RecapWire.model_validate_json(response.message.content or "{}")
         result = RecapResult(**parsed.model_dump(),
             input_tokens=getattr(response, "prompt_eval_count", None),

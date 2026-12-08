@@ -36,6 +36,7 @@ def harness(monkeypatch):
     monkeypatch.setattr(chapter_service, "download_file", lambda key: STORY.encode())
     monkeypatch.setattr(chapter_service, "MAX_UNIT_CHARS", 100)
     monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    monkeypatch.setenv("TRANSLATION_JOB_PROVIDER", "ollama")
     monkeypatch.setenv("LLM_MODEL", "mock-model")
     monkeypatch.setenv("PHASE_C_PRIVATE_ENABLED", "1")
     calls = []

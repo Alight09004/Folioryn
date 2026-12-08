@@ -29,6 +29,7 @@ class JobCreate(BaseModel):
     max_cost_microusd: int = Field(default=0, ge=0)
     max_batch_units: int = Field(default=4, ge=1, le=8)
     max_attempts: int = Field(default=3, ge=1, le=10)
+    style_instructions: str = Field(default="", max_length=500)
 
 
 class JobOut(BaseModel):
@@ -50,6 +51,15 @@ class JobOut(BaseModel):
     max_cost_microusd: int
     error_code: str | None
     lease_expires_at: str | None
+    error_detail: str | None = None
+    retry_eligible: bool = False
+    next_attempt_at: str | None = None
+    reported_tokens: int = 0
+    unknown_reserved_tokens: int = 0
+    remaining_requests: int = 0
+    remaining_tokens: int = 0
+    fallback_proposal: dict | None = None
+    provider_history: list[dict] = Field(default_factory=list)
 
 
 class ProposalOut(BaseModel):
@@ -101,6 +111,9 @@ def _job(db: Session, job_id: str) -> TranslationJob:
 def _out(db: Session, job: TranslationJob) -> dict:
     value = job_progress(db, job)
     value["lease_expires_at"] = value["lease_expires_at"].isoformat() if value["lease_expires_at"] else None
+    value["next_attempt_at"] = value["next_attempt_at"].isoformat() if value["next_attempt_at"] else None
+    if value["fallback_proposal"]:
+        value["fallback_proposal"]["expires_at"] = value["fallback_proposal"]["expires_at"].isoformat()
     return value
 
 
@@ -109,15 +122,34 @@ def start_job(book_id: str, body: JobCreate, idempotency_key: str | None = Heade
               db: Session = Depends(get_db)):
     from app.services.chapter_translation import provider_config
     require_book(db, book_id)
-    provider, _ = provider_config()
+    provider, _ = provider_config(for_job=True)
     try:
         rate = int(os.getenv("GEMINI_COST_RATE_MICROUSD_PER_MILLION", "0")) if provider == "gemini" else 0
     except ValueError as exc:
         raise HTTPException(503, "Translation pricing configuration is invalid") from exc
     job = create_job(db, book_id, body.target_language, idempotency_key,
         body.max_requests, body.max_tokens, body.max_cost_microusd,
-        rate, body.max_batch_units, body.max_attempts)
+        rate, body.max_batch_units, body.max_attempts, body.style_instructions)
     return _out(db, job)
+
+
+class FallbackDecision(BaseModel):
+    decision: str = Field(pattern="^(approve|decline)$")
+
+
+@router.post("/translation/jobs/{job_id}/fallback/{proposal_id}", response_model=JobOut)
+def decide_fallback(job_id: str, proposal_id: str, body: FallbackDecision,
+                    db: Session = Depends(get_db)):
+    from app.services.translation_handoff import decide, ollama_ready
+    from app.models.translation import TranslationFallbackProposal
+    _job(db, job_id)  # Owner check before reading proposal state.
+    proposal = db.get(TranslationFallbackProposal, proposal_id)
+    if proposal is None or proposal.job_id != job_id:
+        raise HTTPException(404, "Fallback proposal not found")
+    model = proposal.to_model
+    db.rollback()  # Do not hold a DB transaction through local model preflight.
+    ready = ollama_ready(model) if body.decision == "approve" else False
+    return _out(db, decide(db, job_id, proposal_id, body.decision, ready))
 
 
 @router.get("/translation/books/{book_id}/jobs", response_model=list[JobOut])

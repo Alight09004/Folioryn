@@ -2,6 +2,7 @@
 
 import io
 import uuid
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -12,6 +13,7 @@ from sqlalchemy.pool import StaticPool
 from app.core.database import Base, get_db
 from app.main import app
 from app.models import Book, Chapter, SourceUnit, IngestionJob, TranslationJob
+from app.models.translation import TranslationFallbackProposal
 from app.routers import storage, retrieval, ingestion
 
 MUTATION = {"X-Folioryn-Request": "1"}
@@ -31,6 +33,7 @@ def workspace(monkeypatch, tmp_path):
     app.dependency_overrides[get_db] = sessions
     monkeypatch.setenv("PHASE_D1_PRIVATE_ENABLED", "1")
     monkeypatch.setenv("PHASE_C_PRIVATE_ENABLED", "1")
+    monkeypatch.setenv("TRANSLATION_JOB_PROVIDER", "ollama")
     monkeypatch.setattr(storage, "upload_file", lambda **kwargs: kwargs["key"])
     monkeypatch.setattr(storage, "index_book", lambda **kwargs: {
         "book_id": kwargs["book_id"], "filename": kwargs["filename"],
@@ -140,6 +143,38 @@ def test_session_csrf_and_translation_job_controls_are_owner_scoped(workspace):
     assert alice.get(f"/translation/jobs/{job_id}").status_code == 200
     assert alice.post("/auth/logout", headers=MUTATION).status_code == 204
     assert alice.get("/storage/books").status_code == 401
+
+
+def test_fallback_approval_owner_and_duplicate_guard(workspace, monkeypatch):
+    from app.services import translation_handoff
+    alice, bob, factory, _ = workspace
+    book = alice.post("/storage/upload", files={"file": ("handoff.txt", b"Mara crossed the bridge.")},
+                      headers=MUTATION).json()["book"]
+    job_id, proposal_id = str(uuid.uuid4()), str(uuid.uuid4())
+    with factory() as db:
+        record = db.get(Book, book["id"])
+        assert record.owner_id
+        record.status = "ready"
+        db.add(TranslationJob(id=job_id, book_id=record.id, target_language="Vietnamese",
+            provider="gemini", model="mock-gemini", prompt_version="phase-c-1",
+            source_hash="a" * 64, request_key=str(uuid.uuid4()), status="awaiting_fallback_approval",
+            desired_state="run", max_attempts=3, max_requests=100, requests_used=3,
+            max_tokens=200000, tokens_used=100, max_cost_microusd=500000,
+            cost_used_microusd=100, cost_rate_microusd_per_million=1000000,
+            max_batch_units=1, total_units=0, completed_units=0, stale_units=0,
+            lease_generation=0, provider_policy="gemini_approval", execution_generation=0))
+        db.add(TranslationFallbackProposal(id=proposal_id, job_id=job_id,
+            execution_generation=0, from_provider="gemini", from_model="mock-gemini",
+            to_provider="ollama", to_model="mock-ollama", source_hash="a" * 64,
+            reason="provider_unavailable", status="pending",
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=1)))
+        db.commit()
+    monkeypatch.setattr(translation_handoff, "ollama_ready", lambda model: True)
+    endpoint = f"/translation/jobs/{job_id}/fallback/{proposal_id}"
+    assert bob.get(f"/translation/jobs/{job_id}").status_code == 404
+    assert bob.post(endpoint, json={"decision": "approve"}, headers=MUTATION).status_code == 404
+    assert alice.post(endpoint, json={"decision": "approve"}, headers=MUTATION).status_code == 200
+    assert alice.post(endpoint, json={"decision": "approve"}, headers=MUTATION).status_code == 409
 
 
 def test_vietnamese_job_and_reader_contract_for_owned_book(workspace, monkeypatch):
