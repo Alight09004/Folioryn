@@ -1,10 +1,8 @@
-"""Private workspace registration and session endpoints."""
-
 import hashlib
 import os
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -17,9 +15,25 @@ from app.models import Book, LoginSession, User
 router = APIRouter(prefix="/auth", tags=["Private Workspace Authentication"])
 
 
-class Credentials(BaseModel):
+class LoginCredentials(BaseModel):
     email: str = Field(min_length=3, max_length=320)
-    password: str = Field(min_length=12, max_length=256)
+    password: str = Field(min_length=1, max_length=256)
+
+
+class RegisterCredentials(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+    password: str = Field(min_length=8, max_length=256)
+
+    @field_validator("password")
+    @classmethod
+    def validate_password_complexity(cls, value: str) -> str:
+        has_upper = any(ch.isupper() for ch in value)
+        has_symbol = any(not ch.isalnum() and not ch.isspace() for ch in value)
+        if not has_upper or not has_symbol:
+            raise ValueError(
+                "Password must be at least 8 characters and include at least one uppercase letter and one symbol"
+            )
+        return value
 
 
 class Profile(BaseModel):
@@ -40,7 +54,7 @@ def _set_cookie(response: Response, token: str):
 
 
 @router.post("/register", status_code=201, response_model=Profile)
-def register(body: Credentials, request: Request, response: Response, db: Session = Depends(get_db)):
+def register(body: RegisterCredentials, request: Request, response: Response, db: Session = Depends(get_db)):
     validate_browser_mutation(request)
     email = body.email.strip().lower()
     if not EMAIL.fullmatch(email):
@@ -58,7 +72,7 @@ def register(body: Credentials, request: Request, response: Response, db: Sessio
 
 
 @router.post("/login", response_model=Profile)
-def login(body: Credentials, request: Request, response: Response, db: Session = Depends(get_db)):
+def login(body: LoginCredentials, request: Request, response: Response, db: Session = Depends(get_db)):
     validate_browser_mutation(request)
     user = db.scalar(select(User).where(User.email == body.email.strip().lower()))
     if user is None or not verify_password(body.password, user.password_hash):

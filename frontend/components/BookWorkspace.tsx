@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import BrandMark from "@/components/BrandMark";
 import { ingestionWarningLabel } from "@/lib/ingestionWarnings";
 import { useRouter } from "next/navigation";
 import { FormEvent, useCallback, useEffect, useState } from "react";
@@ -18,6 +19,7 @@ const sourceLocation = (locator: Record<string, unknown> | null | undefined) => 
   if (typeof locator.page === "number") return `Trang ${locator.page}`;
   return "Đoạn gốc";
 };
+const chapterRole = (role: string | undefined) => ({cover: "Bìa", contents: "Mục lục", front_matter: "Phần đầu sách", back_matter: "Phần cuối sách", appendix: "Phụ lục"}[role || ""] || "");
 const TARGET_LANGUAGE = "Vietnamese"; // Existing backend and revision identifier.
 const ingestionStageName = (stage: string) => ({upload: "Đang tải lên", parse: "Đang trích xuất và nhận dạng chữ", index: "Đang chuẩn bị tìm kiếm", verify: "Đang kiểm tra nội dung", complete: "Đã xử lý xong"}[stage] || "Đang xử lý");
 const languageName = (code: string | null | undefined) => ({en: "English", vi: "Tiếng Việt", mul: "Nhiều ngôn ngữ", und: "Chưa xác định"}[code || "und"] || code || "Chưa xác định");
@@ -190,7 +192,17 @@ export default function BookWorkspace({ bookId }: { bookId: string }) {
   async function openSource(event: React.MouseEvent<HTMLAnchorElement>, hit: SearchHit) {
     event.preventDefault(); setError("");
     if (!hit.chapter_id) { setError("This legacy citation has no chapter anchor."); return; }
-    setChapterId(hit.chapter_id); setOffset(0);
+    if (!hit.canonical_version || hit.canonical_version === book?.canonical_version) {
+      setChapterId(hit.chapter_id); setOffset(0);
+    }
+    if (hit.canonical_version && typeof hit.source_start === "number" && typeof hit.source_end === "number") {
+      try {
+        const passage = await api<{text: string; locator: Record<string, unknown> | null; chapter_id: string; source_start: number; source_end: number}>(`/ingestion/books/${bookId}/source-span?canonical_version=${encodeURIComponent(hit.canonical_version)}&start=${hit.source_start}&end=${hit.source_end}`);
+        setCitation({text: passage.text, locator: passage.locator, chapter_id: passage.chapter_id, unit_id: "", ordinal: 0});
+        setTab("read"); window.scrollTo({top: 0, behavior: "smooth"});
+        return;
+      } catch (reason) { setError(reason instanceof Error ? reason.message : "Không mở được đoạn nguồn."); return; }
+    }
     const unitId = hit.source_unit_ids?.[0];
     if (unitId) {
       try {
@@ -205,7 +217,7 @@ export default function BookWorkspace({ bookId }: { bookId: string }) {
 
   const sourceLink = (_hit: SearchHit) => "#reader";
   return <div className="shell">
-    <header className="topbar"><Link className="brand" href="/library">Folioryn</Link><nav className="topnav"><Link href="/library">Your library</Link></nav></header>
+    <header className="topbar"><BrandMark href="/library" /><nav className="topnav"><Link href="/library">Your library</Link></nav></header>
     <main>
       <div className="workspace-head"><p className="eyebrow">Your private book</p><h1>{book?.title || book?.filename || "Opening book…"}</h1><p className="muted">{languageName(book?.source_language)} - {book?.filename} {book?.source_format ? `· ${book.source_format.toUpperCase()}` : ""}</p>{book && <span className="badge">{statusName(book.status === "ready" ? "ready" : (book.extraction_status || book.status))}</span>}</div>
       {error && <p className="status error" role="alert">{error}</p>}
@@ -213,7 +225,7 @@ export default function BookWorkspace({ bookId }: { bookId: string }) {
       {book && !["ready"].includes(book.status) && <div className="status"><strong>{statusName(book.extraction_status || book.status)}</strong><p className="small">{book.extraction_status === "ocr_required" ? "PDF này có trang cần nhận dạng chữ. Chọn thử lại để tiếp tục xử lý bằng OCR cục bộ." : book.extraction_status === "needs_review" ? "Kiểm tra bản gốc và các cảnh báo trích xuất trước khi chấp nhận." : "Hệ thống đang chuẩn bị nội dung và chỉ mục tìm kiếm."}</p><button className="button quiet" onClick={() => void act(async () => { const rows = await api<IngestionJob[]>(`/ingestion/jobs?book_id=${bookId}`); setIngestion(rows[0] || null); })}>Check processing</button>{ingestion && <p>{ingestion.expected_sections > 0 && <>{ingestion.processed_sections}/{ingestion.expected_sections} {ingestion.source_format === "pdf" ? "trang" : "phần"} đã xử lý · </>}{ingestion.status === "running" ? ingestionStageName(ingestion.stage) : statusName(ingestion.status)}</p>}</div>}
       {ingestion && <div className="actions" style={{marginBottom: 30}}>{["failed", "ocr_required"].includes(ingestion.status) && <button className="button secondary" disabled={busy} onClick={() => void act(() => api(`/ingestion/jobs/${ingestion.id}/retry`, {method:"POST"}))}>{ingestion.status === "ocr_required" ? "Thử lại với OCR" : "Thử lại"}</button>}{ingestion.status === "needs_review" && <button className="button secondary" disabled={busy} onClick={() => { const reason = prompt("Describe the source pages you reviewed before accepting extraction warnings"); if (reason && reason.trim().length >= 10) void act(() => api(`/ingestion/jobs/${ingestion.id}/accept-review`, json({reason}))); }}>Accept after source review</button>}{!["ready", "failed", "canceled", "ocr_required"].includes(ingestion.status) && <button className="button quiet" disabled={busy} onClick={() => void act(() => api(`/ingestion/jobs/${ingestion.id}/cancel`, {method:"POST"}))}>Cancel ingestion</button>}</div>}
       <div role="tablist" aria-label="Book workspace" className="tabs">{(["read", "translation", "memory", "search", "chat"] as Tab[]).map(value => <button key={value} role="tab" aria-selected={tab === value} onClick={() => setTab(value)}>{value === "read" ? "Reader" : value === "translation" ? "Translation" : value === "memory" ? "Memory" : value === "search" ? "Search" : "Ask"}</button>)}</div>
-      {tab === "read" && <section className="section" id="reader"><div className="section-head"><div><p className="eyebrow">Parallel reading</p><h2>Original & Tiếng Việt</h2></div><div className="actions"><label htmlFor="chapter-choice">Chapter</label><select id="chapter-choice" value={chapterId} onChange={event => { setChapterId(event.target.value); setOffset(0); setCitation(null); }}>{chapters.map(chapter => <option key={chapter.id} value={chapter.id}>{chapter.ordinal}. {chapter.title}</option>)}</select></div></div>
+      {tab === "read" && <section className="section" id="reader"><div className="section-head"><div><p className="eyebrow">Parallel reading</p><h2>Original & Tiếng Việt</h2></div><div className="actions"><label htmlFor="chapter-choice">Phần sách</label><select id="chapter-choice" value={chapterId} onChange={event => { setChapterId(event.target.value); setOffset(0); setCitation(null); }}>{chapters.map(chapter => <option key={chapter.id} value={chapter.id}>{chapterRole(chapter.document_role) ? `${chapterRole(chapter.document_role)} · ` : ""}{chapter.title.startsWith("Section ") ? "Phần chưa đặt tên" : chapter.title}</option>)}</select></div></div>{chapters.find(chapter => chapter.id === chapterId)?.structure_confidence === "unverified" && <p className="small muted">Ranh giới phần này được suy ra từ văn bản và chưa được đối chiếu với bản gốc.</p>}
         {citation && <aside className="panel" aria-label="Verified source passage" style={{marginBottom: 28}}><p className="eyebrow">Verified source passage</p><blockquote className="reading-text">{citation.text}</blockquote><p className="small muted">{sourceLocation(citation.locator)}</p></aside>}
         {!chapters.length ? <p className="muted">Chapters will appear when ingestion completes.</p> : readerNeedsPreparation ? <div className="panel"><h3>Prepare this TXT book for reading</h3><p className="muted">This older upload needs its chapter passages saved once before the parallel reader can open it.</p><button className="button" disabled={busy} onClick={() => void act(async () => { const rows = await api<Chapter[]>(`/translation/books/${bookId}/chapters/materialize`, {method:"POST"}); setChapters(rows); setChapterId(rows[0]?.id || ""); setReaderNeedsPreparation(false); })}>Prepare chapters</button></div> : reader && <><div className="reading-grid"><div className="reading-head">Original - {languageName(book?.source_language)}</div><div className="reading-head">Bản dịch - Tiếng Việt</div>{reader.units.map(unit => <div className="reading-grid-row" key={unit.unit_id} style={{display:"contents"}}><div className="reading-cell" id={`unit-${unit.unit_id}`}><p className="unit-meta">Passage {unit.ordinal}</p><div className="reading-text">{unit.original}</div></div><div className="reading-cell"><p className="unit-meta">{unit.revision ? `Revision ${unit.revision} · ${unit.provider}` : "Awaiting translation"}</p><div className="reading-text">{unit.translated || "—"}</div></div></div>)}</div><div className="actions" style={{marginTop: 24}}><button className="button quiet" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - 50))}>Previous passages</button><span className="small muted">{offset + 1}–{Math.min(offset + 50, reader.total_units)} of {reader.total_units}</span><button className="button quiet" disabled={offset + 50 >= reader.total_units} onClick={() => setOffset(offset + 50)}>Next passages</button></div></>}
       </section>}

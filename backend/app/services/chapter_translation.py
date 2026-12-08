@@ -91,7 +91,8 @@ def source_text(book: Book) -> str:
 def materialize(db: Session, book_id: str) -> list[Chapter]:
     book = require_book(db, book_id)
     if book.normalized_storage_key:
-        existing = db.scalars(select(Chapter).where(Chapter.book_id == book_id).order_by(Chapter.ordinal)).all()
+        existing = db.scalars(select(Chapter).where(Chapter.book_id == book_id,
+            Chapter.canonical_version == book.canonical_version).order_by(Chapter.ordinal)).all()
         if not existing:
             raise HTTPException(409, "Canonical chapters are not materialized")
         return existing
@@ -100,7 +101,8 @@ def materialize(db: Session, book_id: str) -> list[Chapter]:
     expected = segment(text, book_id)
     if not expected:
         raise HTTPException(409, "Stored book is empty")
-    existing = db.scalars(select(Chapter).where(Chapter.book_id == book_id).order_by(Chapter.ordinal)).all()
+    existing = db.scalars(select(Chapter).where(Chapter.book_id == book_id,
+        Chapter.canonical_version == book.canonical_version).order_by(Chapter.ordinal)).all()
     if existing:
         if [(c.id, c.source_hash) for c in existing] != [(c.id, c.source_hash) for c, _ in expected]:
             raise HTTPException(409, "Stored source changed after chapter import")
@@ -136,7 +138,9 @@ def memory_for(db: Session, book_id: str, chapter_ordinal: int, source: str, lan
     snapshot = {"glossary": {t.id: t.version for t in terms},
                 "character": {f.id: f.version for f in selected.values()}}
     if chapter_ordinal > 1:
+        book_version = db.scalar(select(Book.canonical_version).where(Book.id == book_id))
         previous_chapter = db.scalar(select(Chapter).where(Chapter.book_id == book_id,
+                                                   Chapter.canonical_version == book_version,
                                                    Chapter.ordinal == chapter_ordinal - 1))
         if previous_chapter:
             summary = db.scalar(select(ChapterSummary).where(ChapterSummary.chapter_id == previous_chapter.id,
@@ -175,7 +179,7 @@ def provider_config(for_job: bool = False) -> tuple[str, str]:
 def translate_chapter(db: Session, book_id: str, chapter_id: str, language: str, max_units: int = 5) -> dict:
     book = require_book(db, book_id)
     chapter = db.get(Chapter, chapter_id)
-    if chapter is None or chapter.book_id != book_id:
+    if chapter is None or chapter.book_id != book_id or chapter.canonical_version != book.canonical_version:
         raise HTTPException(404, "Chapter not found")
     db.commit()  # Release the connection before the R2 read.
     text = chapter_text(book, chapter) if book.normalized_storage_key else (
@@ -192,7 +196,8 @@ def translate_chapter(db: Session, book_id: str, chapter_id: str, language: str,
         db.commit()
     elif (run.provider, run.model) != (provider, model):
         raise HTTPException(409, "Configured provider/model differs from this translation run")
-    units = db.scalars(select(SourceUnit).where(SourceUnit.chapter_id == chapter_id).order_by(SourceUnit.ordinal)).all()
+    units = db.scalars(select(SourceUnit).where(SourceUnit.chapter_id == chapter_id,
+        SourceUnit.translate_default.is_(True)).order_by(SourceUnit.ordinal)).all()
     completed = {r.unit_id for r in db.scalars(select(TranslationRevision).where(
         TranslationRevision.run_id == run.id, TranslationRevision.status == "complete")).all()}
     pending = [unit for unit in units if unit.id not in completed][:max_units]

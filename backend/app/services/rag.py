@@ -194,11 +194,14 @@ def ask_book(
     book_id: str,
     limit: int = 5,
     owner_id: str | None = None,
+    canonical_version: str | None = None,
 ) -> dict:
     # Step 1: Retrieve evidence from the selected book.
     args = {"question": question, "book_id": book_id, "limit": limit}
     if owner_id:
         args["owner_id"] = owner_id
+    if canonical_version:
+        args["canonical_version"] = canonical_version
     retrieved = search_book(**args)
 
     if not retrieved:

@@ -2,15 +2,69 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { FormEvent, useCallback, useEffect, useState } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import BrandMark from "@/components/BrandMark";
 import { api, ApiError } from "@/lib/api";
 import type { Book, IngestionJob, Profile } from "@/lib/types";
 
 const formats = ".txt,.epub,.pdf,.docx";
-const ingestionStageName = (stage: string) => ({upload: "Đang tải lên", parse: "Đang trích xuất và nhận dạng chữ", index: "Đang chuẩn bị tìm kiếm", verify: "Đang kiểm tra nội dung", complete: "Đã xử lý xong"}[stage] || "Đang xử lý");
-const sourceName = (code: string | null) => ({en: "English", vi: "Tiếng Việt", mul: "Nhiều ngôn ngữ", und: "Chưa xác định"}[code || "und"] || code || "Chưa xác định");
-const progressName = (status: string) => ({ready: "Sẵn sàng đọc", complete: "Trích xuất xong", processing: "Đang xử lý", queued: "Đang chờ", receiving: "Đang tải lên", running: "Đang xử lý", needs_review: "Cần kiểm tra nội dung", ocr_required: "Cần nhận dạng chữ", incomplete: "Nội dung chưa đầy đủ", failed: "Xử lý thất bại", canceled: "Đã hủy"}[status] || "Cần kiểm tra trạng thái");
-const warningName = (code: string) => ({source_language_insufficient_text: "Chưa đủ chữ để xác định ngôn ngữ nguồn.", source_language_low_confidence: "Chưa thể xác định chắc chắn ngôn ngữ nguồn.", source_language_mixed: "Sách có thể chứa nhiều ngôn ngữ.", source_language_metadata_conflict: "Ngôn ngữ ghi trong file khác với nội dung được trích xuất."}[code] || "Có cảnh báo trích xuất; hãy kiểm tra bản gốc.");
+const ingestionStageName = (stage: string) => ({
+  upload: "Đang tải lên",
+  parse: "Đang trích xuất và nhận dạng chữ",
+  index: "Đang chuẩn bị tìm kiếm",
+  verify: "Đang kiểm tra nội dung",
+  complete: "Đã xử lý xong",
+}[stage] || "Đang xử lý");
+
+const sourceName = (code: string | null) => ({
+  en: "English",
+  vi: "Tiếng Việt",
+  ja: "Tiếng Nhật",
+  fr: "Tiếng Pháp",
+  de: "Tiếng Đức",
+  zh: "Tiếng Trung",
+  mul: "Nhiều ngôn ngữ",
+  und: "Chưa xác định",
+}[code || "und"] || code || "Chưa xác định");
+
+const progressName = (status: string) => ({
+  ready: "Sẵn sàng đọc",
+  complete: "Trích xuất xong",
+  processing: "Đang xử lý",
+  queued: "Đang chờ",
+  receiving: "Đang tải lên",
+  running: "Đang xử lý",
+  needs_review: "Cần kiểm tra nội dung",
+  ocr_required: "Cần nhận dạng chữ",
+  incomplete: "Nội dung chưa đầy đủ",
+  failed: "Xử lý thất bại",
+  canceled: "Đã hủy",
+}[status] || "Đang xử lý");
+
+const warningName = (code: string) => ({
+  source_language_insufficient_text: "Chưa đủ chữ để xác định ngôn ngữ nguồn.",
+  source_language_low_confidence: "Chưa thể xác định chắc chắn ngôn ngữ nguồn.",
+  source_language_mixed: "Sách có thể chứa nhiều ngôn ngữ.",
+  source_language_metadata_conflict: "Ngôn ngữ ghi trong file khác với nội dung được trích xuất.",
+}[code] || "Có cảnh báo trích xuất; hãy kiểm tra bản gốc.");
+
+function statusTone(status: string): "success" | "warning" | "error" | "subtle" {
+  if (status === "ready" || status === "complete") return "success";
+  if (["processing", "queued", "receiving", "running", "needs_review", "ocr_required", "incomplete"].includes(status)) return "warning";
+  if (status === "failed" || status === "canceled") return "error";
+  return "subtle";
+}
+
+function coverTone(code: string | null): "sepia" | "blue" | "elevated" {
+  if (code === "en" || code === "fr") return "sepia";
+  if (code === "vi" || code === "mul") return "blue";
+  return "elevated";
+}
+
+function emailInitials(email: string | undefined): string {
+  if (!email) return "FL";
+  return email.slice(0, 2).toUpperCase();
+}
 
 export default function LibraryWorkspace() {
   const router = useRouter();
@@ -23,21 +77,39 @@ export default function LibraryWorkspace() {
   const [error, setError] = useState("");
   const [offset, setOffset] = useState(0);
 
+  const [collapsed, setCollapsed] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [langFilter, setLangFilter] = useState<string>("all");
+  const [viewMode, setViewMode] = useState<"grid" | "list">("grid");
+
   const refresh = useCallback(async () => {
     try {
-      const [me, rows] = await Promise.all([api<Profile>("/auth/me"), api<Book[]>(`/storage/books?offset=${offset}&limit=20`)]);
-      setProfile(me); setBooks(rows); setError("");
+      const [me, rows] = await Promise.all([
+        api<Profile>("/auth/me"),
+        api<Book[]>(`/storage/books?offset=${offset}&limit=20`),
+      ]);
+      setProfile(me);
+      setBooks(rows);
+      setError("");
     } catch (reason) {
-      if (reason instanceof ApiError && reason.status === 401) { router.replace("/login"); return; }
-      setError(reason instanceof Error ? reason.message : "Could not load your library.");
-    } finally { setLoading(false); }
+      if (reason instanceof ApiError && reason.status === 401) {
+        router.replace("/login");
+        return;
+      }
+      setError(reason instanceof Error ? reason.message : "Không thể tải thư viện của bạn.");
+    } finally {
+      setLoading(false);
+    }
   }, [offset, router]);
 
   useEffect(() => { void refresh(); }, [refresh]);
+
   useEffect(() => {
     if (!jobs.some(job => !["ready", "failed", "needs_review", "ocr_required", "incomplete", "canceled"].includes(job.status))) return;
     const timer = setInterval(async () => {
-      const updated = await Promise.all(jobs.map(job => api<IngestionJob>(`/ingestion/jobs/${job.id}`).catch(() => job)));
+      const updated = await Promise.all(
+        jobs.map(job => api<IngestionJob>(`/ingestion/jobs/${job.id}`).catch(() => job)),
+      );
       setJobs(updated);
       if (updated.some(job => job.status === "ready")) void refresh();
     }, 4000);
@@ -45,36 +117,422 @@ export default function LibraryWorkspace() {
   }, [jobs, refresh]);
 
   async function upload(event: FormEvent) {
-    event.preventDefault(); if (!file) return;
-    setBusy(true); setError("");
+    event.preventDefault();
+    if (!file) return;
+    setBusy(true);
+    setError("");
     try {
-      const body = new FormData(); body.set("file", file);
+      const body = new FormData();
+      body.set("file", file);
       const job = await api<IngestionJob>("/ingestion/upload", { method: "POST", body });
-      setJobs(current => [job, ...current]); setFile(null);
+      setJobs(current => [job, ...current]);
+      setFile(null);
       const input = document.getElementById("book-file") as HTMLInputElement | null;
       if (input) input.value = "";
       await refresh();
-    } catch (reason) { setError(reason instanceof Error ? reason.message : "Upload failed."); }
-    finally { setBusy(false); }
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Tải sách lên thất bại.");
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function logout() {
-    try { await api<void>("/auth/logout", { method: "POST" }); router.replace("/"); }
-    catch (reason) { setError(reason instanceof Error ? reason.message : "Sign out failed."); }
+    try {
+      await api<void>("/auth/logout", { method: "POST" });
+      router.replace("/");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Đăng xuất thất bại.");
+    }
   }
 
-  return <div className="shell">
-    <header className="topbar"><Link className="brand" href="/library">Folioryn</Link><nav className="topnav" aria-label="Workspace"><span className="small muted">{profile?.email}</span><button className="button quiet" onClick={logout}>Sign out</button></nav></header>
-    <main>
-      <div className="page-head"><div><p className="eyebrow">Private workspace</p><h1>Your library</h1><p className="muted">Only the books you bring here appear on this shelf.</p></div></div>
-      {error && <p role="alert" className="status error">{error}</p>}
-      {loading ? <p role="status">Opening your library…</p> : books.length === 0 && offset === 0 ?
-        <section className="empty-library"><div className="empty-copy"><p className="eyebrow">A beginning of your own</p><h2>Your shelf is waiting.</h2><p className="lead">Upload a book you own to create your first private reading and translation workspace.</p><a className="button" href="#upload">Add your first book</a></div><div className="empty-visual" aria-hidden="true"><span>Every story begins somewhere.</span></div></section> :
-        <section aria-label="Books" className="library-list">{books.map(book => <Link key={book.id} className="library-row" href={`/books/${book.id}`}><span><span className="book-title">{book.title || book.filename}</span><span className="small muted">{sourceName(book.source_language)} · {book.source_format || "TXT"}</span></span><span className="badge">{progressName(book.status === "ready" ? "ready" : (book.extraction_status || book.status))}</span></Link>)}
-          <div className="actions" style={{marginTop: 24}}><button className="button quiet" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - 20))}>Previous</button><span className="small muted">Page {Math.floor(offset / 20) + 1}</span><button className="button quiet" disabled={books.length < 20} onClick={() => setOffset(offset + 20)}>Next</button></div>
-        </section>}
-      <section id="upload" className="section" style={{paddingTop: 55}}><div className="section-head"><div><p className="eyebrow">Add to your shelf</p><h2>Upload a book</h2></div></div><form className="upload-area" onSubmit={upload}><label htmlFor="book-file">Choose your TXT, EPUB, PDF, or DOCX file</label><div className="actions" style={{marginTop: 15}}><input id="book-file" type="file" accept={formats} required onChange={event => setFile(event.target.files?.[0] || null)} /><button className="button" type="submit" disabled={!file || busy}>{busy ? "Uploading…" : "Upload privately"}</button></div><p className="small muted" style={{marginTop: 15}}>Maximum 25 MB. Scanned pages are recognized locally when possible and may need review. Processing continues in the ingestion worker.</p></form></section>
-      {jobs.length > 0 && <section className="section" aria-label="Recent uploads"><h2>Recent processing</h2>{jobs.map(job => <div className="record" key={job.id}><Link href={`/books/${job.book_id}`} className="record-title">Book {job.book_id.slice(0, 8)}</Link><p className="small muted">{job.status === "running" ? ingestionStageName(job.stage) : progressName(job.status)} · {job.stage === "parse" ? (job.expected_sections > 0 ? `${job.processed_sections}/${job.expected_sections} trang hoặc phần` : "Đang phân tích tài liệu") : `${job.indexed_chunks}/${job.expected_chunks} indexed`}</p>{job.warnings.length > 0 && <p className="status">{job.warnings.slice(0, 3).map(warningName).join(" · ")}</p>}</div>)}</section>}
-    </main><footer className="footer">Your books remain in your private workspace.</footer>
-  </div>;
+  function focusUpload() {
+    const section = document.getElementById("upload");
+    section?.scrollIntoView({ behavior: "smooth" });
+    const input = document.getElementById("book-file") as HTMLInputElement | null;
+    input?.focus();
+  }
+
+  const languageCodes = useMemo(() => {
+    const seen = new Set<string>();
+    for (const book of books) {
+      if (book.source_language) seen.add(book.source_language);
+    }
+    return Array.from(seen);
+  }, [books]);
+
+  const filteredBooks = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return books.filter(book => {
+      if (langFilter !== "all" && (book.source_language || "und") !== langFilter) return false;
+      if (!q) return true;
+      const title = (book.title || book.filename).toLowerCase();
+      const lang = sourceName(book.source_language).toLowerCase();
+      return title.includes(q) || book.filename.toLowerCase().includes(q) || lang.includes(q);
+    });
+  }, [books, langFilter, searchQuery]);
+
+  const recentBooks = books.slice(0, 2);
+
+  return (
+    <div className="lib-layout">
+      {/* Collapsible Left Sidebar */}
+      <aside id="app-sidebar" className={`lib-sidebar${collapsed ? " is-collapsed" : ""}`}>
+        <div className="lib-sidebar-top">
+          <div className="lib-sidebar-brand">
+            <BrandMark href="/library" />
+            <button
+              type="button"
+              onClick={() => setCollapsed(v => !v)}
+              aria-label={collapsed ? "Mở rộng thanh bên" : "Thu gọn thanh bên"}
+              className="lib-icon-btn"
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <rect x="3" y="3" width="18" height="18" rx="2" />
+                <line x1="9" y1="3" x2="9" y2="21" />
+              </svg>
+            </button>
+          </div>
+
+          <button type="button" onClick={focusUpload} className="button lib-upload-shortcut">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+              <polyline points="14 2 14 8 20 8" />
+              <line x1="12" y1="18" x2="12" y2="12" />
+              <polyline points="9 15 12 12 15 15" />
+            </svg>
+            <span className="lib-sidebar-label">Tải sách lên</span>
+          </button>
+
+          <nav aria-label="Điều hướng thư viện" className="lib-nav">
+            <Link href="/library" aria-current="page" className="lib-nav-item is-active">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+                <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
+              </svg>
+              <span className="lib-sidebar-label">Thư viện của tôi</span>
+            </Link>
+
+            {books.length > 0 && (
+              <div className="lib-sidebar-section lib-sidebar-label">
+                <span className="lib-sidebar-heading">Mở gần đây</span>
+                {books.slice(0, 4).map(book => (
+                  <Link key={book.id} href={`/books/${book.id}`} className="lib-recent-link">
+                    <span className="lib-recent-title">{book.title || book.filename}</span>
+                    <span className="lib-recent-fmt">{(book.source_format || "TXT").toUpperCase()}</span>
+                  </Link>
+                ))}
+              </div>
+            )}
+          </nav>
+        </div>
+
+        <div className="lib-sidebar-foot">
+          <div className="lib-user">
+            <div className="lib-avatar" aria-hidden="true">{emailInitials(profile?.email)}</div>
+            <div className="lib-user-meta lib-sidebar-label">
+              <p className="lib-user-email">{profile?.email || "Đang tải…"}</p>
+              <p className="lib-user-sub">Thư viện riêng tư</p>
+            </div>
+          </div>
+          <button type="button" onClick={logout} title="Đăng xuất" aria-label="Đăng xuất" className="lib-icon-btn lib-sidebar-label">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+              <polyline points="16 17 21 12 16 7" />
+              <line x1="21" y1="12" x2="9" y2="12" />
+            </svg>
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Workspace */}
+      <main className="lib-main">
+        <header className="lib-topbar">
+          <div className="lib-topbar-title">
+            <h1>Thư viện của tôi</h1>
+            <span className="lib-topbar-count">
+              {books.length === 0
+                ? "Thư viện trống"
+                : `${books.length} sách · ${Math.max(1, languageCodes.length)} ngôn ngữ`}
+            </span>
+          </div>
+          <button type="button" onClick={focusUpload} className="button">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+              <polyline points="14 2 14 8 20 8" />
+              <line x1="12" y1="18" x2="12" y2="12" />
+              <polyline points="9 15 12 12 15 15" />
+            </svg>
+            <span>Tải sách lên</span>
+          </button>
+        </header>
+
+        <div className="lib-content">
+          {error && <p role="alert" className="status error">{error}</p>}
+
+          {loading ? (
+            <p role="status" className="muted">Đang mở thư viện của bạn…</p>
+          ) : books.length === 0 && offset === 0 ? (
+            <section className="empty-library">
+              <div className="empty-copy">
+                <p className="eyebrow">Khởi đầu riêng tư</p>
+                <h2>Kệ sách của bạn đang chờ.</h2>
+                <p className="lead">
+                  Mỗi tài khoản mới đều bắt đầu với thư viện trống. Hãy tải lên cuốn sách bạn sở hữu để đọc song ngữ và hỏi đáp kèm trích dẫn.
+                </p>
+                <a className="button" href="#upload">Thêm cuốn sách đầu tiên</a>
+              </div>
+              <div className="empty-visual" aria-hidden="true">
+                <span>Mọi câu chuyện đều bắt đầu từ một trang giấy.</span>
+              </div>
+            </section>
+          ) : (
+            <>
+              {/* Recently Opened */}
+              <section aria-labelledby="recent-heading" className="lib-block">
+                <h2 id="recent-heading" className="lib-block-title">Mở gần đây</h2>
+                <div className="lib-recent-grid">
+                  {recentBooks.map(book => {
+                    const effectiveStatus = book.status === "ready" ? "ready" : (book.extraction_status || book.status);
+                    const tone = statusTone(effectiveStatus);
+                    const cover = coverTone(book.source_language);
+                    return (
+                      <article key={book.id} className="lib-recent-card">
+                        <div className={`lib-cover-sm lib-cover-${cover}`} aria-hidden="true">
+                          <span>{(book.source_language || "TXT").toUpperCase()}</span>
+                          <strong>{book.title || book.filename}</strong>
+                        </div>
+                        <div className="lib-recent-info">
+                          <div className="lib-recent-head">
+                            <h3>{book.title || book.filename}</h3>
+                            <span className="lib-lang-pill">{sourceName(book.source_language)}</span>
+                          </div>
+                          <p className="small muted">
+                            {(book.source_format || "TXT").toUpperCase()} · {book.chapter_count > 0 ? `${book.chapter_count} chương` : "Đang phân tích"}
+                          </p>
+                          <span className={`lib-status-pill is-${tone}`}>{progressName(effectiveStatus)}</span>
+                        </div>
+                        <Link href={`/books/${book.id}`} className="button secondary compact">
+                          Mở sách
+                        </Link>
+                      </article>
+                    );
+                  })}
+                </div>
+              </section>
+
+              {/* Search, Filter & View Controls */}
+              <section aria-label="Điều khiển thư viện" className="lib-controls">
+                <div className="lib-controls-left">
+                  <div className="lib-search-wrap">
+                    <svg className="lib-search-icon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <circle cx="11" cy="11" r="8" />
+                      <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                    </svg>
+                    <input
+                      type="search"
+                      value={searchQuery}
+                      onChange={e => setSearchQuery(e.target.value)}
+                      placeholder="Lọc theo tên sách hoặc ngôn ngữ..."
+                      className="lib-search-input"
+                    />
+                  </div>
+
+                  <div className="lib-filter-group" role="group" aria-label="Lọc ngôn ngữ">
+                    <button
+                      type="button"
+                      onClick={() => setLangFilter("all")}
+                      className={`lib-filter-btn${langFilter === "all" ? " is-active" : ""}`}
+                    >
+                      Tất cả ({books.length})
+                    </button>
+                    {languageCodes.map(code => (
+                      <button
+                        key={code}
+                        type="button"
+                        onClick={() => setLangFilter(code)}
+                        className={`lib-filter-btn${langFilter === code ? " is-active" : ""}`}
+                      >
+                        {sourceName(code)}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div role="tablist" aria-label="Kiểu hiển thị" className="lib-view-switch">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={viewMode === "grid"}
+                    onClick={() => setViewMode("grid")}
+                    className={`lib-view-btn${viewMode === "grid" ? " is-active" : ""}`}
+                  >
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                      <rect x="3" y="3" width="7" height="7" />
+                      <rect x="14" y="3" width="7" height="7" />
+                      <rect x="14" y="14" width="7" height="7" />
+                      <rect x="3" y="14" width="7" height="7" />
+                    </svg>
+                    <span>Lưới</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={viewMode === "list"}
+                    onClick={() => setViewMode("list")}
+                    className={`lib-view-btn${viewMode === "list" ? " is-active" : ""}`}
+                  >
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                      <line x1="8" y1="6" x2="21" y2="6" />
+                      <line x1="8" y1="12" x2="21" y2="12" />
+                      <line x1="8" y1="18" x2="21" y2="18" />
+                      <line x1="3" y1="6" x2="3.01" y2="6" />
+                      <line x1="3" y1="12" x2="3.01" y2="12" />
+                      <line x1="3" y1="18" x2="3.01" y2="18" />
+                    </svg>
+                    <span>Danh sách</span>
+                  </button>
+                </div>
+              </section>
+
+              {/* Book Grid / List */}
+              {filteredBooks.length === 0 ? (
+                <p className="muted">Không tìm thấy cuốn sách nào khớp với bộ lọc hiện tại.</p>
+              ) : viewMode === "grid" ? (
+                <section aria-label="Danh sách sách" className="lib-grid">
+                  {filteredBooks.map(book => {
+                    const effectiveStatus = book.status === "ready" ? "ready" : (book.extraction_status || book.status);
+                    const tone = statusTone(effectiveStatus);
+                    const cover = coverTone(book.source_language);
+                    return (
+                      <Link key={book.id} href={`/books/${book.id}`} className="lib-card">
+                        <div className="lib-card-top">
+                          <div className={`lib-cover-md lib-cover-${cover}`} aria-hidden="true">
+                            <span>{(book.source_language || "TXT").toUpperCase()}</span>
+                            <div>
+                              <strong>{book.title || book.filename}</strong>
+                              <small>{(book.source_format || "TXT").toUpperCase()}</small>
+                            </div>
+                          </div>
+                          <div className="lib-card-meta">
+                            <span className="lib-lang-tag">{sourceName(book.source_language)}</span>
+                            <h3>{book.title || book.filename}</h3>
+                            <p className="small muted">{book.filename}</p>
+                            <span className={`lib-status-pill is-${tone}`}>
+                              {progressName(effectiveStatus)}
+                              {book.chapter_count > 0 ? ` · ${book.chapter_count} chương` : ""}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="lib-card-foot">
+                          <span className="small muted">
+                            {book.character_count > 0 ? `${book.character_count.toLocaleString("vi-VN")} ký tự` : "Đang chuẩn bị dữ liệu"}
+                          </span>
+                          <span className="lib-open-text">Mở sách →</span>
+                        </div>
+                      </Link>
+                    );
+                  })}
+                </section>
+              ) : (
+                <section aria-label="Danh sách sách dạng bảng" className="lib-list-view">
+                  {filteredBooks.map(book => {
+                    const effectiveStatus = book.status === "ready" ? "ready" : (book.extraction_status || book.status);
+                    const tone = statusTone(effectiveStatus);
+                    const cover = coverTone(book.source_language);
+                    return (
+                      <Link key={book.id} href={`/books/${book.id}`} className="lib-list-row">
+                        <div className="lib-list-main">
+                          <div className={`lib-cover-xs lib-cover-${cover}`} aria-hidden="true">
+                            <span>{(book.source_language || "TXT").toUpperCase()}</span>
+                          </div>
+                          <div className="lib-list-text">
+                            <h3>{book.title || book.filename}</h3>
+                            <p className="small muted">
+                              {sourceName(book.source_language)} · {(book.source_format || "TXT").toUpperCase()}
+                              {book.chapter_count > 0 ? ` · ${book.chapter_count} chương` : ""}
+                            </p>
+                          </div>
+                        </div>
+                        <div className="lib-list-right">
+                          <span className={`lib-status-pill is-${tone}`}>{progressName(effectiveStatus)}</span>
+                          <span className="button secondary compact">Mở</span>
+                        </div>
+                      </Link>
+                    );
+                  })}
+                </section>
+              )}
+
+              <div className="actions">
+                <button className="button quiet" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - 20))}>
+                  Trang trước
+                </button>
+                <span className="small muted">Trang {Math.floor(offset / 20) + 1}</span>
+                <button className="button quiet" disabled={books.length < 20} onClick={() => setOffset(offset + 20)}>
+                  Trang sau
+                </button>
+              </div>
+            </>
+          )}
+
+          {/* Upload Section */}
+          <section id="upload" className="lib-upload-section">
+            <div className="section-head">
+              <div>
+                <p className="eyebrow">Thêm vào kệ sách</p>
+                <h2>Tải sách lên</h2>
+              </div>
+            </div>
+            <form className="upload-area" onSubmit={upload}>
+              <label htmlFor="book-file" className="lib-upload-label">
+                Chọn tệp TXT, EPUB, PDF hoặc DOCX
+              </label>
+              <div className="actions" style={{ marginTop: 14 }}>
+                <input
+                  id="book-file"
+                  type="file"
+                  accept={formats}
+                  required
+                  onChange={event => setFile(event.target.files?.[0] || null)}
+                />
+                <button className="button" type="submit" disabled={!file || busy}>
+                  {busy ? "Đang tải lên…" : "Tải lên riêng tư"}
+                </button>
+              </div>
+              <p className="small muted" style={{ marginTop: 14, marginBottom: 0 }}>
+                Tối đa 25 MB. Trang scan sẽ được nhận dạng chữ cục bộ khi có thể và có thể cần kiểm tra lại. Quá trình xử lý tiếp tục trong ingestion worker.
+              </p>
+            </form>
+          </section>
+
+          {jobs.length > 0 && (
+            <section className="lib-block" aria-label="Tiến trình tải lên gần đây">
+              <h2 className="lib-block-title">Đang xử lý gần đây</h2>
+              <div className="panel">
+                {jobs.map(job => (
+                  <div className="record" key={job.id}>
+                    <Link href={`/books/${job.book_id}`} className="record-title">
+                      Sách {job.book_id.slice(0, 8)}
+                    </Link>
+                    <p className="small muted" style={{ marginBottom: 4 }}>
+                      {job.status === "running" ? ingestionStageName(job.stage) : progressName(job.status)} ·{" "}
+                      {job.stage === "parse"
+                        ? (job.expected_sections > 0
+                            ? `${job.processed_sections}/${job.expected_sections} trang hoặc phần`
+                            : "Đang phân tích tài liệu")
+                        : `${job.indexed_chunks}/${job.expected_chunks} đoạn đã lập chỉ mục`}
+                    </p>
+                    {job.warnings.length > 0 && (
+                      <p className="status">{job.warnings.slice(0, 3).map(warningName).join(" · ")}</p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+        </div>
+      </main>
+    </div>
+  );
 }

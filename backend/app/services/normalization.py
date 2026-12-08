@@ -62,9 +62,21 @@ def build(book_id: str, source_hash: str, extracted: Extraction,
     if not text.strip():
         raise ExtractionError("empty_document", "Document has no normalized text")
     chapters = []
-    for block in blocks:
-        if not chapters or block["kind"] == "heading" and chapters[-1]["blocks"] or (
-            block["end"] - chapters[-1]["start"] > 30000 and chapters[-1]["blocks"]):
+    structure_aware = pipeline_version.startswith("d1-structure-")
+    for block_index, block in enumerate(blocks):
+        # The structure-aware pipeline never turns a processing size into an
+        # authorial chapter. Older versions keep their historical IDs.
+        next_block = blocks[block_index + 1] if block_index + 1 < len(blocks) else None
+        label_before_heading = (structure_aware and block["kind"] == "page_label" and
+            next_block is not None and next_block["kind"] == "heading" and
+            block["locator"].get("page") == next_block["locator"].get("page"))
+        prior_block = blocks[block_index - 1] if block_index else None
+        heading_after_label = (structure_aware and block["kind"] == "heading" and
+            prior_block is not None and prior_block["kind"] == "page_label" and
+            prior_block["locator"].get("page") == block["locator"].get("page"))
+        if not chapters or block["kind"] == "heading" and chapters[-1]["blocks"] and not heading_after_label or (
+            not structure_aware and block["end"] - chapters[-1]["start"] > 30000 and chapters[-1]["blocks"]) or (
+            label_before_heading and chapters[-1]["blocks"]):
             chapters.append({"ordinal": len(chapters) + 1, "start": block["start"],
                 "end": block["end"], "byte_start": block["byte_start"],
                 "byte_end": block["byte_end"], "title": "", "blocks": []})
@@ -78,13 +90,19 @@ def build(book_id: str, source_hash: str, extracted: Extraction,
     chunks = []
     for chapter in chapters:
         chapter["title"] = chapter["title"] or f"Section {chapter['ordinal']}"
+        structural = next((b for b in chapter["blocks"] if b["kind"] == "heading"), chapter["blocks"][0])
+        chapter["role"] = structural["formatting"].get("role", "main")
+        chapter["structure_confidence"] = structural["formatting"].get("structure_confidence", "unverified")
+        chapter["translate_default"] = chapter["role"] in {"main", "unclassified"}
         chapter["id"] = stable(book_id, version, "chapter", chapter["ordinal"], chapter["start"])
         chapter["hash"] = sha(text[chapter["start"]:chapter["end"]])
-        chapter["locator"] = chapter["blocks"][0]["locator"]
+        chapter["locator"] = dict(chapter["blocks"][0]["locator"])
+        if "hierarchy_level" in structural["formatting"]:
+            chapter["locator"]["hierarchy_level"] = structural["formatting"]["hierarchy_level"]
         # New OCR extractions keep page/method boundaries in both translation
         # units and retrieval chunks. A citation for page N must never contain
         # source text from page N+1. Legacy canonical IDs remain unchanged.
-        ranges = [(chapter["start"], chapter["end"], chapter["locator"])]
+        ranges = [(chapter["start"], chapter["end"], chapter["locator"], chapter["role"], chapter["translate_default"])]
         if extracted.pipeline_fingerprint:
             scoped = chapter["blocks"]
             ranges = []
@@ -93,13 +111,15 @@ def build(book_id: str, source_hash: str, extracted: Extraction,
                 start = block["start"]
                 end = following["start"] if following else chapter["end"]
                 locator = block["locator"]
-                if ranges and (ranges[-1][2].get("page"), ranges[-1][2].get("extraction_method")) == (
-                    locator.get("page"), locator.get("extraction_method")):
-                    ranges[-1] = (ranges[-1][0], end, ranges[-1][2])
+                role = block["formatting"].get("role", "main")
+                include = block["formatting"].get("translate_default", True)
+                if ranges and (ranges[-1][2].get("page"), ranges[-1][2].get("extraction_method"), ranges[-1][3], ranges[-1][4]) == (
+                    locator.get("page"), locator.get("extraction_method"), role, include):
+                    ranges[-1] = (ranges[-1][0], end, ranges[-1][2], role, include)
                 else:
-                    ranges.append((start, end, locator))
+                    ranges.append((start, end, locator, role, include))
         unit_number = 0
-        for range_start, range_end, locator in ranges:
+        for range_start, range_end, locator, role, include in ranges:
             cursor = range_start
             while cursor < range_end:
                 stop = min(cursor + max_unit_chars, range_end)
@@ -117,9 +137,10 @@ def build(book_id: str, source_hash: str, extracted: Extraction,
                     unit_number += 1
                     units.append({"id": stable(book_id, version, "unit", chapter["ordinal"], unit_number, cursor),
                         "chapter_id": chapter["id"], "ordinal": unit_number, "start": cursor,
-                        "end": stop, "hash": sha(text[cursor:stop]), "locator": locator})
+                        "end": stop, "hash": sha(text[cursor:stop]), "locator": locator,
+                        "role": role, "translate_default": include})
                 cursor = stop
-        for range_start, range_end, locator in ranges:
+        for range_start, range_end, locator, role, include in ranges:
             cursor = range_start
             while cursor < range_end:
                 stop = min(cursor + 900, range_end)
@@ -128,7 +149,7 @@ def build(book_id: str, source_hash: str, extracted: Extraction,
                     chunk_id = stable(book_id, version, "chunk", ordinal, cursor, sha(text[cursor:stop]))
                     chunks.append({"id": chunk_id, "ordinal": ordinal, "chapter_id": chapter["id"],
                         "start": cursor, "end": stop, "hash": sha(text[cursor:stop]),
-                        "locator": locator,
+                        "locator": locator, "role": role,
                         "unit_ids": [u["id"] for u in units if u["chapter_id"] == chapter["id"] and
                                      u["start"] < stop and u["end"] > cursor]})
                 if stop == range_end:

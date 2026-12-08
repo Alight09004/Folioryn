@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models import (Chapter, SourceUnit, TranslationJob, TranslationRevision,
+from app.models import (Book, Chapter, SourceUnit, TranslationJob, TranslationRevision,
                         TranslationRun, TranslationStaleUnit, TranslationProposal)
 from app.models.translation import TranslationProviderSegment, TranslationFallbackProposal, TranslationAttempt
 from app.services.chapter_translation import digest, materialize, provider_config, require_book, source_text
@@ -46,18 +46,22 @@ def create_job(db: Session, book_id: str, language: str, request_key: str | None
     db.commit()
     source_hash = book.normalized_sha256 or digest(source_text(book))
     prior = db.scalars(select(TranslationRun).join(Chapter).where(
-        Chapter.book_id == book_id, TranslationRun.target_language == language)).all()
+        Chapter.book_id == book_id, Chapter.canonical_version == book.canonical_version,
+        TranslationRun.target_language == language)).all()
     # Historic run provenance is immutable; a new job may consume compatible
     # completed units from a prior provider without changing their attribution.
     active = db.scalar(select(TranslationJob).where(TranslationJob.book_id == book_id,
         TranslationJob.target_language == language, TranslationJob.status.in_(ACTIVE)))
     if active:
         raise HTTPException(409, "An active translation job already exists")
-    total = db.scalar(select(func.count(SourceUnit.id)).join(Chapter).where(Chapter.book_id == book_id)) or 0
+    total = db.scalar(select(func.count(SourceUnit.id)).join(Chapter).where(
+        Chapter.book_id == book_id, Chapter.canonical_version == book.canonical_version,
+        SourceUnit.translate_default.is_(True))) or 0
     if not total:
         raise HTTPException(409, "Book has no translation units")
     job = TranslationJob(id=str(uuid.uuid4()), book_id=book_id, target_language=language, provider=provider, model=model,
-        prompt_version=PROMPT_VERSION, source_hash=source_hash, request_key=key,
+        prompt_version=PROMPT_VERSION, source_hash=source_hash,
+        source_version=book.canonical_version, request_key=key,
         status="queued", desired_state="run", max_attempts=max_attempts,
         max_requests=max_requests, requests_used=0, max_tokens=max_tokens, tokens_used=0,
         max_cost_microusd=max_cost_microusd, cost_used_microusd=0,
@@ -70,6 +74,13 @@ def create_job(db: Session, book_id: str, language: str, request_key: str | None
     db.add(TranslationProviderSegment(job_id=job.id, generation=0,
         provider=provider, model=model, reason="created"))
     try:
+        # Serialize job creation with source activation. The earlier source
+        # read happens before provider checks and cannot be trusted here.
+        locked_book = db.scalar(select(Book).where(Book.id == book_id).with_for_update())
+        if not locked_book or locked_book.canonical_version != job.source_version or (
+                locked_book.normalized_sha256 and locked_book.normalized_sha256 != source_hash):
+            db.rollback()
+            raise HTTPException(409, "Book source changed while creating the translation job")
         db.commit()
     except IntegrityError as exc:
         db.rollback()
@@ -78,9 +89,22 @@ def create_job(db: Session, book_id: str, language: str, request_key: str | None
 
 
 def job_progress(db: Session, job: TranslationJob) -> dict:
-    total = db.scalar(select(func.count(SourceUnit.id)).join(Chapter).where(Chapter.book_id == job.book_id)) or 0
+    from app.models import Book, SourceVersion
+    book = db.get(Book, job.book_id)
+    version = job.source_version
+    if version is None:
+        matches = db.scalars(select(SourceVersion.canonical_version).where(
+            SourceVersion.book_id == job.book_id,
+            SourceVersion.normalized_sha256 == job.source_hash)).all()
+        version = (matches[0] if len(matches) == 1 else None) if matches else (
+            book.canonical_version if book and (
+                not book.normalized_sha256 or book.normalized_sha256 == job.source_hash) else None)
+    total = db.scalar(select(func.count(SourceUnit.id)).join(Chapter).where(
+        Chapter.book_id == job.book_id, Chapter.canonical_version == version,
+        SourceUnit.translate_default.is_(True))) or 0
     done = db.scalar(select(func.count(func.distinct(TranslationRevision.unit_id)))
         .join(SourceUnit).join(Chapter).where(Chapter.book_id == job.book_id,
+            Chapter.canonical_version == version, SourceUnit.translate_default.is_(True),
             TranslationRevision.target_language == job.target_language,
             TranslationRevision.status == "complete")) or 0
     stale = db.scalar(select(func.count(TranslationStaleUnit.id)).where(
@@ -115,6 +139,19 @@ def job_progress(db: Session, job: TranslationJob) -> dict:
 
 
 def control_job(db: Session, job: TranslationJob, action: str) -> TranslationJob:
+    from app.models import Book, SourceVersion
+    book = db.get(Book, job.book_id)
+    ambiguous_legacy = False
+    if action in {"resume", "retry"} and book and book.normalized_storage_key and job.source_version is None:
+        matches = db.scalars(select(SourceVersion.canonical_version).where(
+            SourceVersion.book_id == job.book_id,
+            SourceVersion.normalized_sha256 == job.source_hash)).all()
+        ambiguous_legacy = len(matches) > 1 or (len(matches) == 1 and matches[0] != book.canonical_version)
+    if action in {"resume", "retry"} and book and (
+            ambiguous_legacy or
+            job.source_version and book.canonical_version != job.source_version or
+            book.normalized_sha256 and book.normalized_sha256 != job.source_hash):
+        raise HTTPException(409, "This job belongs to a historical source version")
     if action == "pause" and job.status in {"queued", "running", "waiting_retry"}:
         job.desired_state = "pause"
         if job.status != "running":
@@ -146,14 +183,19 @@ def control_job(db: Session, job: TranslationJob, action: str) -> TranslationJob
 
 def mark_stale(db: Session, book_id: str, language: str | None, from_chapter: int,
                reason: str, commit: bool = True) -> int:
+    book = db.get(Book, book_id)
     jobs = db.scalars(select(TranslationJob).where(TranslationJob.book_id == book_id)).all()
     affected = 0
     for job in jobs:
         if language and job.target_language != language or job.status == "canceled":
             continue
+        if book and (job.source_version and job.source_version != book.canonical_version or
+                     book.normalized_sha256 and job.source_hash != book.normalized_sha256):
+            continue
         job_affected = 0
         rows = db.execute(select(TranslationRevision, SourceUnit).join(SourceUnit).join(Chapter).where(
-            Chapter.book_id == book_id, Chapter.ordinal >= from_chapter,
+            Chapter.book_id == book_id, Chapter.canonical_version == (book.canonical_version if book else None),
+            Chapter.ordinal >= from_chapter,
             TranslationRevision.target_language == job.target_language,
             TranslationRevision.status == "complete")).all()
         for revision, unit in rows:

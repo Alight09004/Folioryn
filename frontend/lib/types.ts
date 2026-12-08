@@ -3,6 +3,7 @@ export type Book = {
   id: string; title: string | null; filename: string; status: string;
   source_format: string | null; extraction_status: string | null;
   source_language: string | null;
+  canonical_version?: string | null;
   chapter_count: number; character_count: number; created_at: string;
 };
 export type IngestionJob = {
@@ -13,6 +14,7 @@ export type IngestionJob = {
 };
 export type Chapter = {
   id: string; ordinal: number; title: string; unit_count: number;
+  document_role?: string; structure_confidence?: string; hierarchy_level?: number;
   translations: { target_language: string; status: string }[];
 };
 export type ReaderUnit = {
@@ -51,6 +53,7 @@ export type Proposal = {
 export type SearchHit = {
   book_id: string; filename: string; text: string; score: number;
   chapter_id: string | null; source_unit_ids: string[]; source_locator: Record<string, unknown> | null;
+  source_start?: number | null; source_end?: number | null; canonical_version?: string | null;
 };
 export type ChatAnswer = {
   answer: string; status: string; citations: SearchHit[];
