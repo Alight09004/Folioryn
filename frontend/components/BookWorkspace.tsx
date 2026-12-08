@@ -1,0 +1,161 @@
+"use client";
+
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { FormEvent, useCallback, useEffect, useState } from "react";
+import { api, json, ApiError } from "@/lib/api";
+import type { Book, Chapter, ReaderPage, TranslationJob, IngestionJob, Glossary, Character, Proposal, SearchHit, ChatAnswer } from "@/lib/types";
+
+type Tab = "read" | "translation" | "memory" | "search" | "chat";
+type Conversation = { id: string; book_id: string; title: string };
+type Message = { id?: string; role: string; content: string; citations?: SearchHit[] };
+const TARGET_LANGUAGE = "Vietnamese"; // Existing backend and revision identifier.
+const languageName = (code: string | null | undefined) => ({en: "English", vi: "Tiếng Việt", mul: "Nhiều ngôn ngữ", und: "Chưa xác định"}[code || "und"] || code || "Chưa xác định");
+const statusName = (status: string) => ({ready: "Sẵn sàng đọc", complete: "Trích xuất xong", processing: "Đang xử lý", indexing: "Đang lập chỉ mục", failed: "Xử lý thất bại", needs_review: "Cần kiểm tra nội dung", ocr_required: "PDF cần OCR", incomplete: "Nội dung chưa đầy đủ", queued: "Đang chờ", running: "Đang dịch", completed: "Đã dịch xong", paused: "Đã tạm dừng", waiting_retry: "Đang chờ thử lại", canceled: "Đã hủy", budget_exhausted: "Đã hết hạn mức"}[status] || "Cần kiểm tra trạng thái");
+const jobErrorName = (code: string) => ({provider_timeout: "Ollama phản hồi quá chậm. Có thể thử lại khi dịch vụ sẵn sàng.", provider_rate_limit: "Nhà cung cấp đang giới hạn yêu cầu. Hãy thử lại sau.", invalid_response: "Bản dịch trả về chưa hợp lệ. Có thể thử lại.", budget_exhausted: "Job đã dùng hết hạn mức. Không thể tự động thử lại."}[code] || "Job chưa hoàn tất. Kiểm tra trạng thái trước khi thử lại.");
+
+export default function BookWorkspace({ bookId }: { bookId: string }) {
+  const router = useRouter();
+  const [book, setBook] = useState<Book | null>(null);
+  const [ingestion, setIngestion] = useState<IngestionJob | null>(null);
+  const [chapters, setChapters] = useState<Chapter[]>([]);
+  const [chapterId, setChapterId] = useState("");
+  const [reader, setReader] = useState<ReaderPage | null>(null);
+  const [readerNeedsPreparation, setReaderNeedsPreparation] = useState(false);
+  const [offset, setOffset] = useState(0);
+  const [jobs, setJobs] = useState<TranslationJob[]>([]);
+  const [glossary, setGlossary] = useState<Glossary[]>([]);
+  const [characters, setCharacters] = useState<Character[]>([]);
+  const [proposals, setProposals] = useState<Proposal[]>([]);
+  const [tab, setTab] = useState<Tab>("read");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [term, setTerm] = useState(""); const [translation, setTranslation] = useState("");
+  const [name, setName] = useState(""); const [factKind, setFactKind] = useState("pronoun"); const [factKey, setFactKey] = useState(""); const [factValue, setFactValue] = useState("");
+  const [query, setQuery] = useState(""); const [hits, setHits] = useState<SearchHit[]>([]);
+  const [citation, setCitation] = useState<{text: string; locator: Record<string, unknown> | null; chapter_id: string; unit_id: string; ordinal: number} | null>(null);
+  const [question, setQuestion] = useState(""); const [messages, setMessages] = useState<Message[]>([]);
+  const [conversationId, setConversationId] = useState("");
+
+  const refresh = useCallback(async () => {
+    try {
+      const item = await api<Book>(`/storage/books/${bookId}`);
+      setBook(item);
+      const ingestions = await api<IngestionJob[]>(`/ingestion/jobs?book_id=${bookId}`).catch(() => [] as IngestionJob[]);
+      setIngestion(ingestions[0] || null);
+      if (item.status !== "ready") { setChapters([]); setJobs([]); setError(""); return; }
+      const [rows, runs] = await Promise.all([
+        api<Chapter[]>(`/translation/books/${bookId}/chapters`),
+        api<TranslationJob[]>(`/translation/books/${bookId}/jobs`),
+      ]);
+      setChapters(rows); setJobs(runs); setChapterId(current => current || rows[0]?.id || "");
+      const conversations = await api<Conversation[]>(`/chat/conversations?book_id=${bookId}`);
+      if (conversations[0]) setConversationId(current => current || conversations[0].id);
+      setError("");
+    } catch (reason) {
+      if (reason instanceof ApiError && reason.status === 401) { router.replace("/login"); return; }
+      setError(reason instanceof Error ? reason.message : "Could not open this book.");
+    }
+  }, [bookId, router]);
+
+  useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => {
+    if (!chapterId) return;
+    api<ReaderPage>(`/translation/books/${bookId}/chapters/${chapterId}/reader?target_language=${encodeURIComponent(TARGET_LANGUAGE)}&offset=${offset}&limit=50`)
+      .then(value => { setReader(value); setReaderNeedsPreparation(false); })
+      .catch(reason => { setReader(null); if (reason instanceof ApiError && reason.status === 404) setReaderNeedsPreparation(true); else setError(reason instanceof Error ? reason.message : "Reader unavailable."); });
+  }, [bookId, chapterId, offset, jobs]);
+  useEffect(() => {
+    if (tab !== "memory") return;
+    Promise.all([
+      api<Glossary[]>(`/translation/books/${bookId}/glossary`),
+      api<Character[]>(`/translation/books/${bookId}/characters`),
+      ...jobs.slice(0, 1).map(job => api<Proposal[]>(`/translation/jobs/${job.id}/proposals`)),
+    ]).then(([g, c, p]) => { setGlossary(g); setCharacters(c); setProposals(p || []); })
+      .catch(reason => setError(reason instanceof Error ? reason.message : "Memory unavailable."));
+  }, [tab, bookId, jobs]);
+  useEffect(() => {
+    if (!conversationId || tab !== "chat") return;
+    api<Message[]>(`/chat/conversations/${conversationId}/messages`).then(setMessages).catch(() => setMessages([]));
+  }, [conversationId, tab]);
+  useEffect(() => {
+    if (!book || book.status === "ready" || ["failed", "ocr_required", "needs_review", "incomplete", "canceled"].includes(book.extraction_status || book.status)) return;
+    const timer = setInterval(() => void refresh(), 5000); return () => clearInterval(timer);
+  }, [book, refresh]);
+  useEffect(() => {
+    if (!jobs.some(job => !["completed", "failed", "canceled", "paused", "budget_exhausted"].includes(job.status))) return;
+    const timer = setInterval(() => void refresh(), 5000); return () => clearInterval(timer);
+  }, [jobs, refresh]);
+
+  async function act(action: () => Promise<unknown>) {
+    setBusy(true); setError("");
+    try { await action(); await refresh(); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : "Action failed."); }
+    finally { setBusy(false); }
+  }
+  async function createJob(event: FormEvent) {
+    event.preventDefault();
+    await act(() => api(`/translation/books/${bookId}/jobs`, json({target_language: TARGET_LANGUAGE, max_requests: 100, max_tokens: 200000, max_batch_units: 4, max_attempts: 3})));
+  }
+  async function saveGlossary(event: FormEvent) {
+    event.preventDefault();
+    await act(async () => { await api(`/translation/books/${bookId}/glossary`, json({ source_term: term, translation, target_language: TARGET_LANGUAGE, locked: true, approval: "approved", provenance: "user" })); setTerm(""); setTranslation(""); setTab("read"); setTab("memory"); });
+  }
+  async function saveCharacter(event: FormEvent) {
+    event.preventDefault();
+    await act(async () => { await api(`/translation/books/${bookId}/characters`, json({ character_name: name, fact_kind: factKind, fact_key: factKey || factKind, fact_value: factValue, approval: "approved", provenance: "user" })); setName(""); setFactKey(""); setFactValue(""); setTab("read"); setTab("memory"); });
+  }
+  async function search(event: FormEvent) {
+    event.preventDefault(); setBusy(true); setError("");
+    try { const result = await api<{results: SearchHit[]}>(`/books/search?q=${encodeURIComponent(query)}&book_id=${bookId}`); setHits(result.results); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : "Search failed."); }
+    finally { setBusy(false); }
+  }
+  async function ask(event: FormEvent) {
+    event.preventDefault(); setBusy(true); setError("");
+    try {
+      let id = conversationId;
+      if (!id) { const created = await api<Conversation>("/chat/conversations", json({book_id: bookId, title: question.slice(0, 80)})); id = created.id; setConversationId(id); }
+      const prompt = question; setQuestion("");
+      const answer = await api<ChatAnswer>("/chat/ask", json({book_id: bookId, question: prompt, conversation_id: id}));
+      setMessages(current => [...current, {role: "user", content: prompt}, {role: "assistant", content: answer.answer, citations: answer.citations}]);
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "Question failed."); }
+    finally { setBusy(false); }
+  }
+
+  async function openSource(event: React.MouseEvent<HTMLAnchorElement>, hit: SearchHit) {
+    event.preventDefault(); setError("");
+    if (!hit.chapter_id) { setError("This legacy citation has no chapter anchor."); return; }
+    setChapterId(hit.chapter_id); setOffset(0);
+    const unitId = hit.source_unit_ids?.[0];
+    if (unitId) {
+      try {
+        const passage = await api<{text: string; locator: Record<string, unknown> | null; chapter_id: string; unit_id: string; ordinal: number}>(`/ingestion/books/${bookId}/units/${unitId}/source`);
+        setCitation(passage);
+        setOffset(Math.floor(Math.max(0, passage.ordinal - 1) / 50) * 50);
+      }
+      catch (reason) { setCitation(null); setError(reason instanceof Error ? reason.message : "Source passage unavailable."); }
+    } else setCitation(null);
+    setTab("read"); window.scrollTo({top: 0, behavior: "smooth"});
+  }
+
+  const sourceLink = (_hit: SearchHit) => "#reader";
+  return <div className="shell">
+    <header className="topbar"><Link className="brand" href="/library">Folioryn</Link><nav className="topnav"><Link href="/library">Your library</Link></nav></header>
+    <main>
+      <div className="workspace-head"><p className="eyebrow">Your private book</p><h1>{book?.title || book?.filename || "Opening book…"}</h1><p className="muted">{languageName(book?.source_language)} - {book?.filename} {book?.source_format ? `· ${book.source_format.toUpperCase()}` : ""}</p>{book && <span className="badge">{statusName(book.status === "ready" ? "ready" : (book.extraction_status || book.status))}</span>}</div>
+      {error && <p className="status error" role="alert">{error}</p>}
+      {book && !["ready"].includes(book.status) && <div className="status"><strong>{statusName(book.extraction_status || book.status)}</strong><p className="small">{book.extraction_status === "ocr_required" ? "PDF này cần OCR trước khi có thể đọc hoặc dịch. Hiện tại Folioryn chưa hỗ trợ OCR." : book.extraction_status === "needs_review" ? "Kiểm tra bản gốc và các cảnh báo trích xuất trước khi chấp nhận." : "Hệ thống đang chuẩn bị nội dung và chỉ mục tìm kiếm."}</p><button className="button quiet" onClick={() => void act(async () => { const rows = await api<IngestionJob[]>(`/ingestion/jobs?book_id=${bookId}`); setIngestion(rows[0] || null); })}>Check processing</button>{ingestion && <p>{ingestion.processed_sections}/{ingestion.expected_sections} sections processed · {statusName(ingestion.status)}</p>}</div>}
+      {ingestion && <div className="actions" style={{marginBottom: 30}}>{ingestion.status === "failed" && <button className="button secondary" disabled={busy} onClick={() => void act(() => api(`/ingestion/jobs/${ingestion.id}/retry`, {method:"POST"}))}>Retry ingestion</button>}{ingestion.status === "needs_review" && <button className="button secondary" disabled={busy} onClick={() => { const reason = prompt("Describe the source pages you reviewed before accepting extraction warnings"); if (reason && reason.trim().length >= 10) void act(() => api(`/ingestion/jobs/${ingestion.id}/accept-review`, json({reason}))); }}>Accept after source review</button>}{!["ready", "failed", "canceled", "ocr_required"].includes(ingestion.status) && <button className="button quiet" disabled={busy} onClick={() => void act(() => api(`/ingestion/jobs/${ingestion.id}/cancel`, {method:"POST"}))}>Cancel ingestion</button>}</div>}
+      <div role="tablist" aria-label="Book workspace" className="tabs">{(["read", "translation", "memory", "search", "chat"] as Tab[]).map(value => <button key={value} role="tab" aria-selected={tab === value} onClick={() => setTab(value)}>{value === "read" ? "Reader" : value === "translation" ? "Translation" : value === "memory" ? "Memory" : value === "search" ? "Search" : "Ask"}</button>)}</div>
+      {tab === "read" && <section className="section" id="reader"><div className="section-head"><div><p className="eyebrow">Parallel reading</p><h2>Original & Tiếng Việt</h2></div><div className="actions"><label htmlFor="chapter-choice">Chapter</label><select id="chapter-choice" value={chapterId} onChange={event => { setChapterId(event.target.value); setOffset(0); setCitation(null); }}>{chapters.map(chapter => <option key={chapter.id} value={chapter.id}>{chapter.ordinal}. {chapter.title}</option>)}</select></div></div>
+        {citation && <aside className="panel" aria-label="Verified source passage" style={{marginBottom: 28}}><p className="eyebrow">Verified source passage</p><blockquote className="reading-text">{citation.text}</blockquote><p className="small muted">Source unit {citation.unit_id} · {citation.locator ? JSON.stringify(citation.locator) : "Chapter source"}</p></aside>}
+        {!chapters.length ? <p className="muted">Chapters will appear when ingestion completes.</p> : readerNeedsPreparation ? <div className="panel"><h3>Prepare this TXT book for reading</h3><p className="muted">This older upload needs its chapter passages saved once before the parallel reader can open it.</p><button className="button" disabled={busy} onClick={() => void act(async () => { const rows = await api<Chapter[]>(`/translation/books/${bookId}/chapters/materialize`, {method:"POST"}); setChapters(rows); setChapterId(rows[0]?.id || ""); setReaderNeedsPreparation(false); })}>Prepare chapters</button></div> : reader && <><div className="reading-grid"><div className="reading-head">Original - {languageName(book?.source_language)}</div><div className="reading-head">Bản dịch - Tiếng Việt</div>{reader.units.map(unit => <div className="reading-grid-row" key={unit.unit_id} style={{display:"contents"}}><div className="reading-cell" id={`unit-${unit.unit_id}`}><p className="unit-meta">Passage {unit.ordinal}</p><div className="reading-text">{unit.original}</div></div><div className="reading-cell"><p className="unit-meta">{unit.revision ? `Revision ${unit.revision} · ${unit.provider}` : "Awaiting translation"}</p><div className="reading-text">{unit.translated || "—"}</div></div></div>)}</div><div className="actions" style={{marginTop: 24}}><button className="button quiet" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - 50))}>Previous passages</button><span className="small muted">{offset + 1}–{Math.min(offset + 50, reader.total_units)} of {reader.total_units}</span><button className="button quiet" disabled={offset + 50 >= reader.total_units} onClick={() => setOffset(offset + 50)}>Next passages</button></div></>}
+      </section>}
+      {tab === "translation" && <section className="section"><div className="section-head"><div><p className="eyebrow">Long-form work</p><h2>Translation jobs</h2></div></div><form className="actions" onSubmit={createJob}><button className="button" disabled={busy || !chapters.length || book?.source_language === "vi" || jobs.some(job => ["queued", "running", "waiting_retry", "paused"].includes(job.status))} type="submit">Dịch sang Tiếng Việt</button></form><p className="small muted">Chọn bắt đầu dịch khi bạn đã sẵn sàng. Tiến trình được lưu để tiếp tục sau khi gián đoạn.</p>{book?.source_language === "vi" && <p className="status">Sách đã bằng tiếng Việt, không cần tạo bản dịch mới.</p>}{jobs.length === 0 && <p className="status">Chưa có bản dịch. Bạn có thể bắt đầu khi sẵn sàng.</p>}{jobs.map(job => <article className="record" key={job.id}><div className="actions"><strong>Tiếng Việt</strong><span className="badge">{statusName(job.status)}</span></div><progress className="progress" max={Math.max(1, job.total_units)} value={job.completed_units} aria-label={`Completed ${job.completed_units} of ${job.total_units} passages`} /><p className="small muted">{job.completed_units}/{job.total_units} passages · {job.requests_used}/{job.max_requests} requests · {job.tokens_used}/{job.max_tokens} tokens · {job.stale_units} needing review</p>{job.error_code && <p role="status" className="status error">{jobErrorName(job.error_code)}</p>}<div className="actions">{(["pause", "resume", "retry", "cancel"] as const).filter(action => action === "pause" ? ["queued", "running", "waiting_retry"].includes(job.status) : action === "resume" ? job.status === "paused" : action === "retry" ? ["failed", "needs_review", "waiting_retry"].includes(job.status) : !["completed", "canceled"].includes(job.status)).map(action => <button className="button quiet" key={action} disabled={busy} onClick={() => void act(() => api(`/translation/jobs/${job.id}/${action}`, {method:"POST"}))}>{{pause:"Tạm dừng",resume:"Tiếp tục",retry:"Thử lại",cancel:"Hủy"}[action]}</button>)}</div></article>)}</section>}
+      {tab === "memory" && <section className="section"><div className="section-head"><div><p className="eyebrow">Continuity</p><h2>Memory & review</h2></div></div><div className="split"><div><h3>Glossary</h3>{glossary.map(item => <div className="record" key={item.id}><strong>{item.source_term}</strong> → {item.translation} <span className="badge">{item.approval}</span><button className="button quiet" onClick={() => { const next = prompt("Approved translation", item.translation); if (next) void act(() => api(`/translation/books/${bookId}/glossary/${item.id}`, {method:"PUT", body: JSON.stringify({translation: next, locked:true, approval:"approved", provenance:"user"})})); }}>Edit</button></div>)}<form onSubmit={saveGlossary} className="panel"><h3>Add approved term</h3><div className="field"><label htmlFor="term">Original term</label><input id="term" required value={term} onChange={event => setTerm(event.target.value)} /></div><div className="field"><label htmlFor="translation">Translation</label><input id="translation" required value={translation} onChange={event => setTranslation(event.target.value)} /></div><button className="button" disabled={busy}>Save term</button></form></div><div><h3>Characters</h3>{characters.map(item => <div className="record" key={item.id}><strong>{item.character_name}</strong> · {item.fact_kind}: {item.fact_value} <span className="badge">{item.approval}</span><button className="button quiet" onClick={() => { const next = prompt("Corrected fact", item.fact_value); if (next) void act(() => api(`/translation/books/${bookId}/characters/${item.id}`, {method:"PUT", body: JSON.stringify({fact_value:next, valid_until:null, approval:"approved", provenance:"user"})})); }}>Edit</button></div>)}<form onSubmit={saveCharacter} className="panel"><h3>Add approved fact</h3><div className="field"><label htmlFor="character-name">Name</label><input id="character-name" required value={name} onChange={event => setName(event.target.value)} /></div><div className="field"><label htmlFor="fact-kind">Fact type</label><select id="fact-kind" value={factKind} onChange={event => setFactKind(event.target.value)}>{["pronoun", "relationship", "alias", "address", "attribute"].map(kind => <option key={kind}>{kind}</option>)}</select></div><div className="field"><label htmlFor="fact-key">Context or relationship key</label><input id="fact-key" value={factKey} onChange={event => setFactKey(event.target.value)} /></div><div className="field"><label htmlFor="fact-value">Rule</label><input id="fact-value" required value={factValue} onChange={event => setFactValue(event.target.value)} /></div><button className="button" disabled={busy}>Save fact</button></form></div></div><h3 style={{marginTop: 48}}>AI suggestions</h3>{proposals.length === 0 ? <p className="muted">No proposals to review.</p> : proposals.map(item => <div className="record" key={item.id}><strong>{item.kind}</strong> <span className="badge">{item.status}</span><p className="small">{JSON.stringify(item.payload)}</p>{item.status === "suggested" && <div className="actions">{(["approve", "reject"] as const).map(decision => <button key={decision} className="button quiet" disabled={busy} onClick={() => void act(() => api(`/translation/jobs/${jobs[0].id}/proposals/${item.id}/review`, json({decision, provenance:"user"})))}>{decision}</button>)}</div>}</div>)}</section>}
+      {tab === "search" && <section className="section"><p className="eyebrow">Within this book</p><h2>Search passages</h2><form className="actions" onSubmit={search}><label className="sr-only" htmlFor="search-query">Search text</label><input id="search-query" className="search-input" style={{maxWidth: 480}} minLength={2} required placeholder="A phrase, name, or idea" value={query} onChange={event => setQuery(event.target.value)} /><button className="button" disabled={busy}>Search</button></form>{hits.map((hit, index) => <article className="quote-result" key={`${hit.book_id}-${index}`}><blockquote>{hit.text}</blockquote><p className="small muted">Source: {hit.filename}</p><a href={sourceLink(hit)} onClick={event => void openSource(event, hit)}>Open source chapter</a></article>)}{query && !busy && hits.length === 0 && <p className="muted" style={{marginTop: 20}}>No matching passages yet.</p>}</section>}
+      {tab === "chat" && <section className="section"><p className="eyebrow">Grounded in your book</p><h2>Ask about this book</h2><p className="muted">Answers cite indexed passages. Review source text before relying on an answer.</p><div className="chat-history" aria-live="polite">{messages.map((message, index) => <article className={`chat-bubble ${message.role}`} key={message.id || index}><strong>{message.role === "user" ? "You" : "Folioryn"}</strong><p>{message.content}</p>{message.citations?.map((hit, i) => <a key={i} href={sourceLink(hit)} onClick={event => void openSource(event, hit)}>Source {i + 1}: {hit.filename}</a>)}</article>)}</div><form onSubmit={ask}><div className="field"><label htmlFor="chat-question">Your question</label><textarea id="chat-question" minLength={3} maxLength={1000} required value={question} onChange={event => setQuestion(event.target.value)} /></div><button className="button" disabled={busy}>Ask with citations</button></form></section>}
+    </main><footer className="footer"><Link href="/library">← Back to your library</Link></footer>
+  </div>;
+}

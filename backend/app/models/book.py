@@ -7,6 +7,7 @@ from sqlalchemy import (
     BigInteger,
     DateTime,
     CheckConstraint,
+    ForeignKey,
     func,
 )
 from sqlalchemy.orm import Mapped, mapped_column
@@ -42,6 +43,9 @@ class Book(Base):
         primary_key=True,
         default=lambda: str(uuid.uuid4()),
     )
+
+    # Null preserves existing ownerless records, which are quarantined by D2 APIs.
+    owner_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
 
     # Book metadata
     filename: Mapped[str] = mapped_column(

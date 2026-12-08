@@ -1,0 +1,50 @@
+export type Profile = { id: string; email: string; library_count: number };
+export type Book = {
+  id: string; title: string | null; filename: string; status: string;
+  source_format: string | null; extraction_status: string | null;
+  source_language: string | null;
+  chapter_count: number; character_count: number; created_at: string;
+};
+export type IngestionJob = {
+  id: string; book_id: string; status: string; stage: string;
+  expected_sections: number; processed_sections: number;
+  expected_chunks: number; indexed_chunks: number; warnings: string[];
+  error_code: string | null;
+};
+export type Chapter = {
+  id: string; ordinal: number; title: string; unit_count: number;
+  translations: { target_language: string; status: string }[];
+};
+export type ReaderUnit = {
+  unit_id: string; ordinal: number; original: string; translated: string | null;
+  revision: number | null; provider: string | null;
+};
+export type ReaderPage = {
+  chapter_id: string; chapter_title: string; total_units: number;
+  offset: number; limit: number; units: ReaderUnit[];
+};
+export type TranslationJob = {
+  id: string; book_id: string; target_language: string; status: string;
+  completed_units: number; total_units: number; stale_units: number;
+  requests_used: number; max_requests: number; tokens_used: number;
+  max_tokens: number; error_code: string | null;
+};
+export type Glossary = {
+  id: string; source_term: string; translation: string; target_language: string;
+  approval: string; locked: boolean; version: number; provenance: string;
+};
+export type Character = {
+  id: string; character_name: string; fact_kind: string; fact_key: string;
+  fact_value: string; approval: string; version: number; provenance: string;
+};
+export type Proposal = {
+  id: string; kind: string; status: string; payload: Record<string, unknown>;
+  source_unit_ids: string[]; provider: string; model: string;
+};
+export type SearchHit = {
+  book_id: string; filename: string; text: string; score: number;
+  chapter_id: string | null; source_unit_ids: string[]; source_locator: Record<string, unknown> | null;
+};
+export type ChatAnswer = {
+  answer: string; status: string; citations: SearchHit[];
+};

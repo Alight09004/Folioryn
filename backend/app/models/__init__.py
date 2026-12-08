@@ -1,5 +1,6 @@
 from app.models.book import Book
 from app.models.ingestion import IngestionJob, DocumentBlock, RetrievalChunk
+from app.models.identity import User, LoginSession, Conversation, ConversationMessage
 from app.models.translation import (Chapter, SourceUnit, ChapterSummary, TranslationRun, TranslationRevision,
                                     GlossaryEntry, GlossaryRevision, CharacterFact, CharacterFactRevision,
                                     TranslationJob, TranslationAttempt, TranslationProposal, ChapterSummaryRevision,

@@ -14,9 +14,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.core.auth import owner_id, owned_book
 from app.models import Book, Chapter, IngestionJob, SourceUnit
 from app.services.parsers.base import ExtractionError, sniff
-from app.services.source_access import chapter_text
+from app.services.source_access import chapter_text, unit_text
 from app.services.storage import object_sha256, upload_stream
 
 
@@ -70,6 +71,15 @@ class SourceOut(BaseModel):
     units: list[SourceUnitOut]
 
 
+class SourcePassageOut(BaseModel):
+    book_id: str
+    chapter_id: str
+    unit_id: str
+    ordinal: int
+    text: str
+    locator: dict | None
+
+
 def _out(job: IngestionJob) -> dict:
     return {"id": job.id, "book_id": job.book_id, "status": job.status, "stage": job.stage,
             "source_format": job.source_format, "expected_sections": job.expected_sections,
@@ -82,6 +92,7 @@ def _job(db: Session, job_id: str) -> IngestionJob:
     job = db.get(IngestionJob, job_id)
     if not job:
         raise HTTPException(404, "Ingestion job not found")
+    owned_book(db, job.book_id)
     return job
 
 
@@ -115,7 +126,8 @@ def upload(file: UploadFile = File(...), idempotency_key: str | None = Header(de
             except ExtractionError as exc:
                 raise HTTPException(400, exc.code) from exc
             original_hash = digest.hexdigest()
-            key = hashlib.sha256(idempotency_key.encode()).hexdigest() if idempotency_key else str(uuid.uuid4())
+            owner = owner_id(db)
+            key = hashlib.sha256(f"{owner}:{idempotency_key}".encode()).hexdigest() if idempotency_key else str(uuid.uuid4())
             existing = db.scalar(select(IngestionJob).where(IngestionJob.request_key == key))
             if existing:
                 if existing.original_sha256 != original_hash or existing.source_format != source_format:
@@ -130,8 +142,9 @@ def upload(file: UploadFile = File(...), idempotency_key: str | None = Header(de
                 book.status = "processing"
             else:
                 book_id = str(uuid.uuid4())
-                storage_key = f"books/{book_id}/original.{source_format}"
-                book = Book(id=book_id, filename=filename, title=Path(filename).stem,
+                storage_key = (f"users/{owner}/books/{book_id}/original.{source_format}" if owner else
+                               f"books/{book_id}/original.{source_format}")
+                book = Book(id=book_id, owner_id=owner, filename=filename, title=Path(filename).stem,
                             storage_key=storage_key, size_bytes=size, status="processing",
                             source_format=source_format, original_sha256=original_hash,
                             extraction_status="pending")
@@ -179,6 +192,15 @@ def get_job(job_id: str, db: Session = Depends(get_db)):
     return _out(_job(db, job_id))
 
 
+@router.get("/jobs", response_model=list[JobOut])
+def list_jobs(book_id: str, limit: int = Query(default=20, ge=1, le=100),
+              db: Session = Depends(get_db)):
+    owned_book(db, book_id)
+    jobs = db.scalars(select(IngestionJob).where(IngestionJob.book_id == book_id)
+                      .order_by(IngestionJob.created_at.desc()).limit(limit)).all()
+    return [_out(job) for job in jobs]
+
+
 @router.post("/jobs/{job_id}/retry", response_model=JobOut)
 def retry(job_id: str, db: Session = Depends(get_db)):
     job = _job(db, job_id)
@@ -223,7 +245,7 @@ def accept_review(job_id: str, body: ReviewDecision, db: Session = Depends(get_d
 @router.get("/books/{book_id}/chapters/{chapter_id}/source", response_model=SourceOut)
 def source(book_id: str, chapter_id: str, offset: int = Query(default=0, ge=0),
            limit: int = Query(default=5000, ge=1, le=5000), db: Session = Depends(get_db)):
-    book = db.get(Book, book_id)
+    book = owned_book(db, book_id)
     chapter = db.get(Chapter, chapter_id)
     if not book or not chapter or chapter.book_id != book_id:
         raise HTTPException(404, "Chapter not found")
@@ -239,3 +261,17 @@ def source(book_id: str, chapter_id: str, offset: int = Query(default=0, ge=0),
                        "locator": json.loads(u.source_locator) if u.source_locator else None}
                       for u in units if u.source_start < chapter.source_start + offset + limit and
                       u.source_end > chapter.source_start + offset]}
+
+
+@router.get("/books/{book_id}/units/{unit_id}/source", response_model=SourcePassageOut)
+def source_passage(book_id: str, unit_id: str, db: Session = Depends(get_db)):
+    book = owned_book(db, book_id)
+    if book.status != "ready":
+        raise HTTPException(409, "Book is not ready")
+    unit = db.get(SourceUnit, unit_id)
+    chapter = db.get(Chapter, unit.chapter_id) if unit else None
+    if chapter is None or chapter.book_id != book_id:
+        raise HTTPException(404, "Source passage not found")
+    return {"book_id": book_id, "chapter_id": chapter.id, "unit_id": unit.id,
+            "ordinal": unit.ordinal, "text": unit_text(book, chapter, unit),
+            "locator": json.loads(unit.source_locator) if unit.source_locator else None}

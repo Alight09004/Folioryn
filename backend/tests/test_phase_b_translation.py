@@ -31,6 +31,9 @@ def api(monkeypatch):
     monkeypatch.setattr(workflow, "download_file", lambda storage_key: STORY.encode() if storage_key == key else None)
     monkeypatch.setenv("LLM_PROVIDER", "ollama")
     monkeypatch.setenv("LLM_MODEL", "fixture-model")
+    # Phase B's direct chapter route is intentionally gated when the Phase C
+    # worker is enabled; keep this legacy regression independent of local .env.
+    monkeypatch.setenv("PHASE_C_PRIVATE_ENABLED", "0")
 
     def dependency():
         with factory() as db:

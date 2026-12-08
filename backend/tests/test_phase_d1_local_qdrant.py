@@ -6,6 +6,7 @@ from qdrant_client import QdrantClient, models
 from app.models import IngestionJob
 from app.services import ingestion_index, ingestion_jobs
 from app.services.retrieval import COLLECTION
+from app.services import retrieval
 from test_phase_d1_worker import isolated, progress_until_done, queue_book
 
 
@@ -31,3 +32,29 @@ def test_isolated_local_qdrant_replay_has_no_duplicate_points(isolated, tmp_path
     assert progress_until_done(factory, job_id) == "ready"
     assert client.count(COLLECTION, exact=True).count == count
     client.close()
+
+
+def test_qdrant_path_can_be_isolated_per_environment(tmp_path, monkeypatch):
+    location = tmp_path / "private-vectors"
+    monkeypatch.setattr(retrieval, "QDRANT_PATH", location)
+    monkeypatch.setattr(retrieval, "_qdrant_client", None)
+    client = retrieval.get_qdrant_client()
+    assert location.is_dir()
+    client.close()
+    monkeypatch.setattr(retrieval, "_qdrant_client", None)
+
+
+def test_search_releases_embedded_qdrant_lock_for_worker(tmp_path, monkeypatch):
+    location = tmp_path / "shared-vectors"
+    monkeypatch.setattr(retrieval, "QDRANT_PATH", location)
+    monkeypatch.setattr(retrieval, "_qdrant_client", None)
+    monkeypatch.setattr(retrieval, "_owned_client", None)
+    monkeypatch.setattr(retrieval, "embed_texts", lambda texts: [[0.1] * 384 for _ in texts])
+    retrieval.ensure_collection()
+    retrieval.release_qdrant_client()
+    assert retrieval.search_book("silver compass", owner_id="test-owner") == []
+    other_process_client = QdrantClient(path=str(location))
+    try:
+        assert other_process_client.collection_exists(COLLECTION)
+    finally:
+        other_process_client.close()

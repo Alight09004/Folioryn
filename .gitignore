@@ -62,3 +62,4 @@ backend/data/
 
 *.db
 *.sqlite3
+/report.txt

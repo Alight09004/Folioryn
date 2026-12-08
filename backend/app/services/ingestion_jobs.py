@@ -19,6 +19,7 @@ from app.models import Book, Chapter, DocumentBlock, IngestionJob, RetrievalChun
 from app.services.ingestion_index import upsert_batch, verify_ids
 from app.services.normalization import build
 from app.services.parsers.base import ExtractionError, sniff
+from app.services.source_language import detect_source_language
 from app.services.storage import download_limited, download_to_file, object_sha256, upload_stream
 
 LEASE_SECONDS = 90
@@ -150,7 +151,7 @@ def _parse_stage(factory: sessionmaker, job_id: str, token: str) -> None:
             return
         book = db.get(Book, job.book_id)
         key, expected, filename, fmt = book.storage_key, job.original_sha256, book.filename, job.source_format
-        book_id = book.id
+        book_id, book_owner = book.id, book.owner_id
         db.commit()
     if object_sha256(key) != expected:
         raise ExtractionError("source_mismatch", "Original R2 object identity is uncertain")
@@ -177,6 +178,9 @@ def _parse_stage(factory: sessionmaker, job_id: str, token: str) -> None:
         if extracted.expected_sections != extracted.processed_sections:
             raise ExtractionError("incomplete_document", "Not all source sections were processed")
         canonical = build(book_id, expected, extracted, MAX_CHARS)
+        language = detect_source_language(canonical.text, extracted.language)
+        if language.warning:
+            extracted.warnings.append(language.warning)
         estimated_tokens = sum((c["end"] - c["start"] + 1) // 2 for c in canonical.chunks)
         if estimated_tokens > MAX_EMBEDDING_TOKENS or time.monotonic() - started > MAX_STAGE_SECONDS:
             raise ExtractionError("resource_limit", "Extraction exceeds processing budget")
@@ -187,10 +191,11 @@ def _parse_stage(factory: sessionmaker, job_id: str, token: str) -> None:
             "version": canonical.version, "original_sha256": expected, "normalized_sha256": canonical.digest,
             "blocks": canonical.blocks, "chapters": canonical.chapters, "units": canonical.units,
             "expected_sections": extracted.expected_sections, "processed_sections": extracted.processed_sections,
-            "warnings": extracted.warnings, "language": extracted.language,
+            "warnings": extracted.warnings, "language": language.code,
         }, ensure_ascii=False), encoding="utf-8")
-        normalized_key = f"books/{book_id}/canonical/{canonical.version}/source.txt"
-        manifest_key = f"books/{book_id}/canonical/{canonical.version}/manifest.json"
+        prefix = (f"users/{book_owner}/books/{book_id}" if book_owner else f"books/{book_id}")
+        normalized_key = f"{prefix}/canonical/{canonical.version}/source.txt"
+        manifest_key = f"{prefix}/canonical/{canonical.version}/manifest.json"
         with text_path.open("rb") as stream:
             upload_stream(stream, normalized_key, "text/plain; charset=utf-8", canonical.digest)
         with manifest_path.open("rb") as stream:
@@ -239,7 +244,7 @@ def _parse_stage(factory: sessionmaker, job_id: str, token: str) -> None:
         book.normalized_storage_key = normalized_key
         book.normalized_sha256 = canonical.digest
         book.canonical_version = canonical.version
-        book.source_language = extracted.language or "und"
+        book.source_language = language.code
         book.extraction_status = "needs_review" if extracted.needs_review else "complete"
         book.character_count = len(canonical.text)
         book.chapter_count = len(canonical.chapters)

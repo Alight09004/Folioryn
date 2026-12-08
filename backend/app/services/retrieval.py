@@ -1,6 +1,8 @@
 import uuid
 import os
-from functools import lru_cache
+import threading
+import time
+from functools import lru_cache, wraps
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +17,9 @@ from app.services.chunking import chunk_text
 
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
+_configured_qdrant_path = Path(os.getenv("QDRANT_PATH", "qdrant_storage"))
+QDRANT_PATH = (_configured_qdrant_path if _configured_qdrant_path.is_absolute()
+               else BACKEND_DIR / _configured_qdrant_path).resolve()
 
 COLLECTION = "folioryn_books_local_384"
 LEGACY_COLLECTION = "novelmind_books_local_384"
@@ -22,13 +27,47 @@ MODEL_NAME = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 VECTOR_SIZE = 384
 
 _qdrant_client: QdrantClient | None = None
+_owned_client: QdrantClient | None = None
+_qdrant_guard = threading.RLock()
 
 
 def get_qdrant_client() -> QdrantClient:
-    global _qdrant_client
+    global _qdrant_client, _owned_client
     if _qdrant_client is None:
-        _qdrant_client = QdrantClient(path=str(BACKEND_DIR / "qdrant_storage"))
+        for attempt in range(30):
+            try:
+                _qdrant_client = QdrantClient(path=str(QDRANT_PATH))
+                _owned_client = _qdrant_client
+                break
+            except RuntimeError as exc:
+                if "already accessed by another instance" not in str(exc):
+                    raise
+                if attempt == 29:
+                    raise HTTPException(503, "Local search index is busy; please retry") from exc
+                time.sleep(0.2)
     return _qdrant_client
+
+
+def release_qdrant_client() -> None:
+    """Release the embedded-store lock after each API or worker operation."""
+    global _qdrant_client, _owned_client
+    if _qdrant_client is not None and _qdrant_client is _owned_client:
+        try:
+            _qdrant_client.close()
+        finally:
+            _qdrant_client = None
+            _owned_client = None
+
+
+def with_qdrant(operation):
+    @wraps(operation)
+    def wrapped(*args, **kwargs):
+        with _qdrant_guard:
+            try:
+                return operation(*args, **kwargs)
+            finally:
+                release_qdrant_client()
+    return wrapped
 
 
 class _QdrantProxy:
@@ -70,7 +109,9 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
     return embeddings.tolist()
 
 
-def index_book(filename: str, text: str, book_id: str | None = None) -> dict:
+@with_qdrant
+def index_book(filename: str, text: str, book_id: str | None = None,
+               owner_id: str | None = None) -> dict:
     chunks = chunk_text(text)
 
     if not chunks:
@@ -93,7 +134,7 @@ def index_book(filename: str, text: str, book_id: str | None = None) -> dict:
                 id=str(uuid.uuid5(uuid.NAMESPACE_URL,
                     f"folioryn:{book_id}:legacy:{chunk.chapter}:{chunk.chunk_index}")),
                 vector=vector,
-                payload={"book_id": book_id, "filename": filename, "chapter": chunk.chapter,
+                payload={"book_id": book_id, "owner_id": owner_id, "filename": filename, "chapter": chunk.chapter,
                          "chunk_index": chunk.chunk_index, "start": chunk.start,
                          "end": chunk.end, "text": chunk.text},
             )
@@ -111,20 +152,26 @@ def index_book(filename: str, text: str, book_id: str | None = None) -> dict:
     }
 
 
+@with_qdrant
 def search_book(
     question: str,
     book_id: str | None = None,
     limit: int = 5,
+    owner_id: str | None = None,
 ) -> list[dict]:
     client = get_qdrant_client()
     collections = [name for name in (COLLECTION, LEGACY_COLLECTION) if client.collection_exists(name)]
     if not collections:
         return []
+    release_qdrant_client()  # Model loading can be slow; do not hold the embedded-store lock.
     query_vector = embed_texts([question])[0]
-    query_filter = None
+    client = get_qdrant_client()
+    conditions = []
+    if owner_id is not None:
+        conditions.append(models.FieldCondition(key="owner_id", match=models.MatchValue(value=owner_id)))
     if book_id:
-        query_filter = models.Filter(must=[models.FieldCondition(
-            key="book_id", match=models.MatchValue(value=book_id))])
+        conditions.append(models.FieldCondition(key="book_id", match=models.MatchValue(value=book_id)))
+    query_filter = models.Filter(must=conditions) if conditions else None
     results = []
     seen = set()
     for name in collections:
