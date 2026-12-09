@@ -1,6 +1,7 @@
 import os
 import json
 from pathlib import Path
+from typing import Literal
 from dotenv import load_dotenv
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
@@ -81,8 +82,9 @@ TRANSLATION_SYSTEM_PROMPT = """You are Folioryn, an expert literary and book tra
 Translate the text faithfully while preserving character voices, cultural nuances, literary tone, and narrative pacing.
 Rules:
 1. Translate accurately without summarizing or skipping parts.
-2. Keep character names and core terminology consistent.
-3. If context is provided, align the translation style and tone with that context.
+2. Read the surrounding context carefully before translating: distinguish proper names, honorifics, and personified entities (e.g., "Mr. Pneumonia" or titled figures) from literal common nouns so character names and personifications are rendered naturally and consistently.
+3. Keep character names, gender, pronouns, and core terminology consistent across all units.
+4. If context or Book Memory is provided, align the translation style, pronouns, and terminology with that context.
 """
 
 
@@ -206,17 +208,53 @@ def generate_recap(passages: list[tuple[str, str]], previous_summary: str,
     """Summarize only completed passages from this chapter; emit cited suggestions."""
     import json
 
+    class MemorySuggestionWire(BaseModel):
+        kind: str
+        source_term: str | None = None
+        translation: str | None = None
+        character_name: str | None = None
+        fact_kind: str | None = None
+        fact_key: str | None = None
+        fact_value: str | None = None
+        source_unit_ids: list[str]
+
     class RecapWire(BaseModel):
         summary: str
         source_unit_ids: list[str]
-        suggestions: list[MemorySuggestion] = Field(default_factory=list)
+        suggestions: list[MemorySuggestionWire] = Field(default_factory=list)
+
+    def _to_recap_result(parsed: RecapWire, input_tokens: int | None, output_tokens: int | None) -> RecapResult:
+        suggestions: list[MemorySuggestion] = []
+        for s in parsed.suggestions:
+            if s.kind == "glossary":
+                val = {k: v for k, v in (("source_term", s.source_term), ("translation", s.translation)) if v}
+            else:
+                val = {
+                    k: v
+                    for k, v in (
+                        ("character_name", s.character_name),
+                        ("fact_kind", s.fact_kind),
+                        ("fact_key", s.fact_key),
+                        ("fact_value", s.fact_value),
+                    )
+                    if v
+                }
+            suggestions.append(MemorySuggestion(kind=s.kind, value=val, source_unit_ids=s.source_unit_ids))
+        return RecapResult(
+            summary=parsed.summary,
+            source_unit_ids=parsed.source_unit_ids,
+            suggestions=suggestions,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+        )
 
     prompt = json.dumps({"previous_summary": previous_summary[:1000],
                          "completed_passages": [{"unit_id": key, "text": value[:1800]}
                                                 for key, value in passages]}, ensure_ascii=False)
     instruction = ("Summarize only the supplied completed chapter passages, continuing the prior recap. "
-                   "Cite supplied unit IDs. Never infer future events. Keep uncertainty explicit. "
-                   "Optional glossary/character suggestions are unapproved and need cited units. "
+                   "Cite supplied unit IDs in source_unit_ids, but keep the summary prose clean without inline UUIDs. "
+                   "Never infer future events. Keep uncertainty explicit. "
+                   "For glossary suggestions include source_term and Vietnamese translation; for character suggestions include character_name, fact_kind (pronoun/relationship/alias/address/attribute), fact_key, and fact_value. "
                    "Return JSON matching the schema.")
     if provider == "gemini":
         key = os.getenv("GEMINI_API_KEY")
@@ -233,9 +271,11 @@ def generate_recap(passages: list[tuple[str, str]], previous_summary: str,
                     max_output_tokens=max_output_tokens, temperature=0.1))
             parsed = RecapWire.model_validate_json(response.text or "{}")
             usage = getattr(response, "usage_metadata", None)
-            result = RecapResult(**parsed.model_dump(),
-                input_tokens=getattr(usage, "prompt_token_count", None),
-                output_tokens=getattr(usage, "candidates_token_count", None))
+            result = _to_recap_result(
+                parsed,
+                getattr(usage, "prompt_token_count", None),
+                getattr(usage, "candidates_token_count", None),
+            )
         finally:
             client.close()
     elif provider == "ollama":
@@ -246,15 +286,128 @@ def generate_recap(passages: list[tuple[str, str]], previous_summary: str,
             format=RecapWire.model_json_schema(),
             options={"temperature": 0.1, "num_ctx": int(os.getenv("OLLAMA_TRANSLATION_NUM_CTX", "4096")), "num_predict": max_output_tokens})
         parsed = RecapWire.model_validate_json(response.message.content or "{}")
-        result = RecapResult(**parsed.model_dump(),
-            input_tokens=getattr(response, "prompt_eval_count", None),
-            output_tokens=getattr(response, "eval_count", None))
+        result = _to_recap_result(
+            parsed,
+            getattr(response, "prompt_eval_count", None),
+            getattr(response, "eval_count", None),
+        )
     else:
         raise HTTPException(503, "Translation provider is not supported")
     allowed = {key for key, _ in passages}
     if not result.summary.strip() or not result.source_unit_ids or not set(result.source_unit_ids) <= allowed:
         raise ValueError("Recap lacks valid source references")
-    if any(s.kind not in {"glossary", "character"} or not s.source_unit_ids or
-           not set(s.source_unit_ids) <= allowed for s in result.suggestions):
-        raise ValueError("Recap suggestion lacks valid source references")
+    # Drop optional memory suggestions that lack valid source citations instead of failing the chapter recap.
+    result.suggestions = [
+        s for s in result.suggestions
+        if s.kind in {"glossary", "character"} and s.source_unit_ids and set(s.source_unit_ids) <= allowed
+    ]
     return result
+
+
+def extract_book_memory(
+    passages: list[tuple[str, str]],
+    target_lang: str,
+    provider: str,
+    model: str,
+    max_output_tokens: int = 2048,
+) -> list[MemorySuggestion]:
+    """Extract suggested characters (gender, pronouns, relationships) and key glossary terms with unit citations."""
+    import json
+
+    class MemorySuggestionWire(BaseModel):
+        kind: Literal["character", "glossary"]
+        source_term: str | None = None
+        translation: str | None = None
+        character_name: str | None = None
+        fact_kind: Literal["attribute", "pronoun", "relationship", "address", "alias"] | None = None
+        fact_key: str | None = None
+        fact_value: str | None = None
+        source_unit_ids: list[str]
+
+    class MemoryExtractWire(BaseModel):
+        suggestions: list[MemorySuggestionWire] = Field(default_factory=list)
+
+    if not passages:
+        return []
+    prompt = json.dumps(
+        {
+            "target_language": target_lang,
+            "passages": [{"unit_id": key, "text": value[:1600]} for key, value in passages],
+        },
+        ensure_ascii=False,
+    )
+    instruction = (
+        "Analyze the supplied book passages and extract:\n"
+        "1. Characters (kind='character'): identify each named character's gender (fact_kind='attribute', fact_key='gender', e.g. 'Nữ' or 'Nam'), "
+        "pronoun/addressing rules in Vietnamese (fact_kind='pronoun' or 'address', fact_key='với <other>' or 'chung', e.g. 'xưng cô / em với Sue'), "
+        "and key relationships (fact_kind='relationship').\n"
+        "2. Key recurring terms, diseases, places, or titles (kind='glossary'): provide source_term and Vietnamese translation.\n"
+        "Every item MUST cite at least one valid unit_id from the input in source_unit_ids. Never invent facts not in the text. Return JSON matching the schema."
+    )
+    if provider == "gemini":
+        key = os.getenv("GEMINI_API_KEY")
+        if not key:
+            raise HTTPException(503, "GEMINI_API_KEY is not configured")
+        from google import genai
+        from google.genai import types
+
+        client = genai.Client(
+            api_key=key,
+            http_options=types.HttpOptions(timeout=30000, retry_options=types.HttpRetryOptions(attempts=1)),
+        )
+        try:
+            response = client.models.generate_content(
+                model=model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=instruction,
+                    response_mime_type="application/json",
+                    response_schema=MemoryExtractWire,
+                    max_output_tokens=max_output_tokens,
+                    temperature=0.1,
+                ),
+            )
+            parsed = MemoryExtractWire.model_validate_json(response.text or "{}")
+        finally:
+            client.close()
+    elif provider == "ollama":
+        from ollama import Client as OllamaClient
+
+        response = OllamaClient(host=os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434"), timeout=120).chat(
+            model=model,
+            messages=[{"role": "system", "content": instruction}, {"role": "user", "content": prompt}],
+            format=MemoryExtractWire.model_json_schema(),
+            options={"temperature": 0.1, "num_ctx": int(os.getenv("OLLAMA_TRANSLATION_NUM_CTX", "4096")), "num_predict": max_output_tokens},
+        )
+        parsed = MemoryExtractWire.model_validate_json(response.message.content or "{}")
+    else:
+        raise HTTPException(503, "Translation provider is not supported")
+
+    allowed = {key for key, _ in passages}
+    results: list[MemorySuggestion] = []
+    for s in parsed.suggestions:
+        cites = [uid for uid in s.source_unit_ids if uid in allowed]
+        if not cites:
+            continue
+        if s.kind == "glossary" and s.source_term and s.translation:
+            results.append(
+                MemorySuggestion(
+                    kind="glossary",
+                    value={"source_term": s.source_term.strip(), "translation": s.translation.strip()},
+                    source_unit_ids=cites,
+                )
+            )
+        elif s.kind == "character" and s.character_name and s.fact_value:
+            results.append(
+                MemorySuggestion(
+                    kind="character",
+                    value={
+                        "character_name": s.character_name.strip(),
+                        "fact_kind": s.fact_kind or "attribute",
+                        "fact_key": (s.fact_key or s.fact_kind or "attribute").strip(),
+                        "fact_value": s.fact_value.strip(),
+                    },
+                    source_unit_ids=cites,
+                )
+            )
+    return results

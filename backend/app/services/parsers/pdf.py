@@ -3,11 +3,52 @@
 from collections import Counter
 from pathlib import Path
 import os
+import re
 import time
 
 import pdfplumber
 
 from .base import Extraction, ExtractionError, ParsedBlock
+
+
+_HYPHEN_END_RE = re.compile(r"([A-Za-zÀ-ỹ]{2,})-$")
+_LOWER_WORD_START_RE = re.compile(r"^[a-zà-ỹ]{2,}")
+
+
+def _join_line_words(line_words: list[tuple[str, float, float]]) -> str:
+    """Join words in a visual line, reconstructing letter-spaced headings when gaps distinguish words."""
+    if not line_words:
+        return ""
+    texts = [w[0] for w in line_words]
+    if len(texts) >= 4 and sum(len(t) == 1 for t in texts) >= len(texts) * 0.75:
+        gaps = [max(0.0, line_words[i][1] - line_words[i - 1][2]) for i in range(1, len(line_words))]
+        small_gaps = [g for g in gaps if g <= 9.0]
+        if small_gaps:
+            threshold = max(small_gaps) * 1.35 + 1.0
+            out = [texts[0]]
+            for i in range(1, len(texts)):
+                gap = gaps[i - 1]
+                if gap > threshold:
+                    out.append(" ")
+                out.append(texts[i])
+            return "".join(out)
+    return " ".join(texts)
+
+
+def _join_paragraph_lines(lines: list[str]) -> str:
+    """Join wrapped visual lines into a paragraph, de-hyphenating broken line-end words."""
+    if not lines:
+        return ""
+    merged = lines[0].strip()
+    for raw_line in lines[1:]:
+        nxt = raw_line.strip()
+        if not nxt:
+            continue
+        if _HYPHEN_END_RE.search(merged) and _LOWER_WORD_START_RE.match(nxt):
+            merged = merged[:-1] + nxt
+        else:
+            merged = f"{merged} {nxt}"
+    return merged.strip()
 
 
 def _image_coverage(page) -> float | None:
@@ -94,12 +135,13 @@ def extract(path: Path, max_pages: int = 1000, progress=None) -> Extraction:
                 lines = []
                 for word, column in ordered:
                     top = float(word["top"])
+                    w_tuple = (word["text"], float(word["x0"]), float(word["x1"]))
                     if not lines or abs(top - lines[-1][0]) > 3 or column != lines[-1][4]:
-                        lines.append([top, [word["text"]], float(word["x0"]), float(word["bottom"]), column])
+                        lines.append([top, [w_tuple], float(word["x0"]), float(word["bottom"]), column])
                     else:
-                        lines[-1][1].append(word["text"])
+                        lines[-1][1].append(w_tuple)
                         lines[-1][3] = max(lines[-1][3], float(word["bottom"]))
-                page_lines.append([(top, " ".join(text), x0, bottom, col) for top, text, x0, bottom, col in lines])
+                page_lines.append([(top, _join_line_words(words_in_line), x0, bottom, col) for top, words_in_line, x0, bottom, col in lines])
             finally:
                 page.close()
             if progress and (page_number % 10 == 0 or page_number == len(pdf.pages)):
@@ -108,17 +150,18 @@ def extract(path: Path, max_pages: int = 1000, progress=None) -> Extraction:
             raise ExtractionError("ocr_required", "PDF contains image-only pages requiring OCR")
         top_counter = Counter(lines[0][1] for lines in page_lines if lines)
         bottom_counter = Counter(lines[-1][1] for lines in page_lines if lines)
-        repeat_threshold = max(3, len(page_lines) // 2)
+        repeat_threshold = max(2, len(page_lines) // 3) if len(page_lines) >= 4 else max(3, len(page_lines) // 2)
         for page_number, lines in enumerate(page_lines, 1):
             paragraph = []
             last_bottom = None
             last_column = None
             def flush():
                 if paragraph:
-                    text = " ".join(item[1] for item in paragraph).strip()
-                    blocks.append(ParsedBlock(text, "paragraph",
-                        {"format": "pdf", "page": page_number,
-                         "bbox": [paragraph[0][2], paragraph[0][0], paragraph[-1][2], paragraph[-1][3]]}))
+                    text = _join_paragraph_lines([item[1] for item in paragraph])
+                    if text:
+                        blocks.append(ParsedBlock(text, "paragraph",
+                            {"format": "pdf", "page": page_number,
+                             "bbox": [paragraph[0][2], paragraph[0][0], paragraph[-1][2], paragraph[-1][3]]}))
                     paragraph.clear()
             for line_number, line in enumerate(lines):
                 top, text, x0, bottom, column = line

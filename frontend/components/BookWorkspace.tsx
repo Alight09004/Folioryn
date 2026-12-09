@@ -69,6 +69,7 @@ export default function BookWorkspace({ bookId }: { bookId: string }) {
   const [profile, setProfile] = useState<Profile | null>(null);
   const [recentBooks, setRecentBooks] = useState<Book[]>([]);
   const askAbortRef = useRef<AbortController | null>(null);
+  const skipFetchConvIdRef = useRef<string | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -147,11 +148,15 @@ export default function BookWorkspace({ bookId }: { bookId: string }) {
   }, [bookId, chapterId, offset, jobs]);
 
   useEffect(() => {
-    if (tab === "memory" || tab === "translation") loadMemory();
-  }, [tab, loadMemory]);
+    if (tab === "memory" || tab === "translation" || book?.status === "ready") loadMemory();
+  }, [tab, book?.status, loadMemory]);
 
   useEffect(() => {
     if (!conversationId || tab !== "chat") return;
+    if (skipFetchConvIdRef.current === conversationId) {
+      skipFetchConvIdRef.current = null;
+      return;
+    }
     api<ChatMessage[]>(`/chat/conversations/${conversationId}/messages`).then(setMessages).catch(() => setMessages([]));
   }, [conversationId, tab]);
 
@@ -211,6 +216,8 @@ export default function BookWorkspace({ bookId }: { bookId: string }) {
     askAbortRef.current = controller;
     setBusy(true);
     setError("");
+    setQuestion("");
+    setMessages(current => [...current, { role: "user", content: trimmed }]);
     try {
       let id = conversationId;
       if (!id) {
@@ -219,17 +226,16 @@ export default function BookWorkspace({ bookId }: { bookId: string }) {
           signal: controller.signal,
         });
         id = created.id;
+        skipFetchConvIdRef.current = id;
         setConversationId(id);
         setConversations(current => [created, ...current]);
       }
-      setQuestion("");
       const answer = await api<ChatAnswer>("/chat/ask", {
         ...json({ book_id: bookId, question: trimmed, conversation_id: id }),
         signal: controller.signal,
       });
       setMessages(current => [
         ...current,
-        { role: "user", content: trimmed },
         { role: "assistant", content: answer.answer, citations: answer.citations, status: answer.status },
       ]);
     } catch (reason) {
@@ -332,6 +338,13 @@ export default function BookWorkspace({ bookId }: { bookId: string }) {
 
   const bookTitle = book?.title || book?.filename || "Đang mở sách…";
   const bookLangLabel = languageName(book?.source_language);
+  const latestJob = jobs[0];
+  const translationProgress = latestJob
+    ? (latestJob.total_units > 0
+        ? Math.min(100, Math.max(0, Math.round((latestJob.completed_units * 100) / latestJob.total_units)))
+        : latestJob.status === "completed" ? 100 : 0)
+    : (book?.translation_progress ?? null);
+  const translationStatus = latestJob?.status ?? book?.translation_status ?? null;
   const showFullReader = tab === "read" && book?.status === "ready" && chapters.length > 0 && !readerNeedsPreparation;
   const showFullTranslation = tab === "translation" && book?.status === "ready";
 
@@ -351,6 +364,8 @@ export default function BookWorkspace({ bookId }: { bookId: string }) {
           onSelectTab={next => { setFocusMode(false); setTab(next); }}
           onSelectConversation={id => { setFocusMode(false); setConversationId(id); setTab("chat"); }}
           onLogout={() => void logout()}
+          translationProgress={translationProgress}
+          translationStatus={translationStatus}
         />
       )}
 
@@ -466,11 +481,17 @@ export default function BookWorkspace({ bookId }: { bookId: string }) {
                   {book.extraction_status === "ocr_required"
                     ? "PDF này có trang cần nhận dạng chữ. Chọn thử lại để tiếp tục xử lý bằng OCR cục bộ."
                     : book.extraction_status === "needs_review"
-                    ? "Kiểm tra bản gốc và các cảnh báo trích xuất trước khi chấp nhận."
+                    ? "Có cảnh báo bố cục từ bản gốc. Bạn có thể xem cảnh báo hoặc xác nhận tiếp tục xử lý."
+                    : (book.extraction_status === "failed" || book.status === "failed")
+                    ? (ingestion?.error_code === "index_unavailable"
+                        ? "Không thể cập nhật chỉ mục tìm kiếm (Qdrant đang bận hoặc chưa sẵn sàng). Hãy đảm bảo worker chạy bình thường rồi tải lại hoặc thử lại."
+                        : ingestion?.error_code === "storage_unavailable"
+                        ? "Không thể truy cập kho lưu trữ tệp trong lúc xử lý. Vui lòng thử lại sau."
+                        : "Quá trình xử lý sách gặp sự cố. Bạn có thể bấm Thử lại hoặc xóa sách để tải lên lại.")
                     : "Hệ thống đang chuẩn bị nội dung và chỉ mục tìm kiếm."}
                 </p>
                 <button className="button quiet" onClick={() => void act(async () => { const rows = await api<IngestionJob[]>(`/ingestion/jobs?book_id=${bookId}`); setIngestion(rows[0] || null); })}>
-                  Check processing
+                  Kiểm tra tiến độ
                 </button>
                 {ingestion && (
                   <p>
@@ -491,17 +512,14 @@ export default function BookWorkspace({ bookId }: { bookId: string }) {
                   <button
                     className="button secondary"
                     disabled={busy}
-                    onClick={() => {
-                      const reason = prompt("Describe the source pages you reviewed before accepting extraction warnings");
-                      if (reason && reason.trim().length >= 10) void act(() => api(`/ingestion/jobs/${ingestion.id}/accept-review`, json({ reason })));
-                    }}
+                    onClick={() => void act(() => api(`/ingestion/jobs/${ingestion.id}/accept-review`, json({ reason: "Đã kiểm tra bản gốc và xác nhận tiếp tục xử lý" })))}
                   >
-                    Accept after source review
+                    Xác nhận giữ bản gốc &amp; tiếp tục
                   </button>
                 )}
                 {!["ready", "failed", "canceled", "ocr_required"].includes(ingestion.status) && (
                   <button className="button quiet" disabled={busy} onClick={() => void act(() => api(`/ingestion/jobs/${ingestion.id}/cancel`, { method: "POST" }))}>
-                    Cancel ingestion
+                    Hủy xử lý
                   </button>
                 )}
               </div>

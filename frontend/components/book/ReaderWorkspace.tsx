@@ -1,8 +1,86 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { FormEvent, ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import type { Chapter, ReaderHighlight, ReaderPage, UserPreferences } from "@/lib/types";
 import { TARGET_LANGUAGE, chapterRole, sourceLocation } from "@/components/book/bookHelpers";
+
+type WordMarkStyle = "yellow" | "green" | "pink" | "underline";
+type WordMark = { id: string; text: string; style: WordMarkStyle };
+
+const TERMINAL_RE = /[.?!…”"’':—]$/;
+const ABBREV_END_RE = /\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|Mt|vs|etc|e\.g|i\.e|[A-Z])\.$/i;
+const CONTINUATION_START_RE = /^[a-zàáảãạăắằẳẵặâấầẩẫậđèéẻẽẹêếềểễệìíỉĩịòóỏõọôốồổỗộơớờởỡợùúủũụưứừửữựỳýỷỹỵ,;)\]]/;
+
+/** Merge erratic PDF line breaks into smooth, readable paragraphs while keeping true breaks. */
+function formatReaderParagraphs(raw: string): string[] {
+  const cleaned = raw.replace(/\r\n/g, "\n").trim();
+  if (!cleaned) return [];
+  const lines = cleaned.split("\n");
+  const paras: string[] = [];
+  let buf = "";
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i].replace(/[ \t]{2,}/g, " ").trim();
+    if (!line) {
+      if (!buf) continue;
+      // Look ahead: if next non-empty line clearly continues an unfinished sentence or follows an abbreviation (Mr., Dr.), keep merging!
+      let nextLine = "";
+      for (let j = i + 1; j < lines.length; j += 1) {
+        const candidate = lines[j].trim();
+        if (candidate) {
+          nextLine = candidate;
+          break;
+        }
+      }
+      if (nextLine && (ABBREV_END_RE.test(buf) || (!TERMINAL_RE.test(buf) && CONTINUATION_START_RE.test(nextLine)))) {
+        continue;
+      }
+      paras.push(buf);
+      buf = "";
+      continue;
+    }
+
+    if (!buf) {
+      buf = line;
+    } else if (ABBREV_END_RE.test(buf) || !TERMINAL_RE.test(buf) || CONTINUATION_START_RE.test(line)) {
+      buf = buf.endsWith("-") ? `${buf.slice(0, -1)}${line}` : `${buf} ${line}`;
+    } else {
+      paras.push(buf);
+      buf = line;
+    }
+  }
+  if (buf) paras.push(buf);
+  return paras.length > 0 ? paras : [cleaned];
+}
+
+function renderMarkedText(text: string, marks: WordMark[]): ReactNode {
+  if (!marks.length) return text;
+  const uniqueTerms = Array.from(new Set(marks.map(m => m.text).filter(t => t.length >= 2)))
+    .sort((a, b) => b.length - a.length);
+  if (!uniqueTerms.length) return text;
+
+  const escaped = uniqueTerms.map(t => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const regex = new RegExp(`(${escaped.join("|")})`, "gi");
+  const parts = text.split(regex);
+  if (parts.length <= 1) return text;
+
+  return parts.map((part, idx) => {
+    const matched = marks.find(m => m.text.toLowerCase() === part.toLowerCase());
+    if (!matched) return part;
+    if (matched.style === "underline") {
+      return (
+        <span key={idx} className="reader-word-ul">
+          {part}
+        </span>
+      );
+    }
+    return (
+      <mark key={idx} className={`reader-word-hl is-${matched.style}`}>
+        {part}
+      </mark>
+    );
+  });
+}
 
 export type CitationBanner = {
   text: string;
@@ -63,6 +141,106 @@ export default function ReaderWorkspace({
   }, [preferences, prefsApplied]);
   const [showToc, setShowToc] = useState(true);
   const [selectedUnitId, setSelectedUnitId] = useState<string | null>(null);
+  const [wordMarks, setWordMarks] = useState<WordMark[]>([]);
+  const [floatBar, setFloatBar] = useState<{ text: string; top: number; left: number } | null>(null);
+  const [jumpInput, setJumpInput] = useState("");
+  const readingRef = useRef<HTMLDivElement | null>(null);
+
+  const marksKey = chapterId ? `folioryn_reader_marks_${chapterId}` : "";
+
+  useEffect(() => {
+    if (!marksKey || typeof window === "undefined") {
+      setWordMarks([]);
+      return;
+    }
+    try {
+      const raw = window.localStorage.getItem(marksKey);
+      setWordMarks(raw ? (JSON.parse(raw) as WordMark[]) : []);
+    } catch {
+      setWordMarks([]);
+    }
+    setFloatBar(null);
+  }, [marksKey]);
+
+  function persistMarks(next: WordMark[]) {
+    setWordMarks(next);
+    if (!marksKey || typeof window === "undefined") return;
+    try {
+      window.localStorage.setItem(marksKey, JSON.stringify(next));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  function applyWordMark(style: WordMarkStyle) {
+    if (!floatBar) return;
+    const phrase = floatBar.text.trim();
+    if (phrase.length < 2) return;
+    const filtered = wordMarks.filter(m => m.text.toLowerCase() !== phrase.toLowerCase());
+    persistMarks([...filtered, { id: `${Date.now()}`, text: phrase, style }]);
+    window.getSelection()?.removeAllRanges();
+    setFloatBar(null);
+  }
+
+  function removeWordMark() {
+    if (!floatBar) return;
+    const phrase = floatBar.text.trim().toLowerCase();
+    persistMarks(wordMarks.filter(m => m.text.toLowerCase() !== phrase));
+    window.getSelection()?.removeAllRanges();
+    setFloatBar(null);
+  }
+
+  function handleTextSelection() {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !readingRef.current) {
+      setFloatBar(null);
+      return;
+    }
+    const text = sel.toString().replace(/\s+/g, " ").trim();
+    if (text.length < 2 || text.length > 160) {
+      setFloatBar(null);
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    if (!readingRef.current.contains(range.commonAncestorContainer)) {
+      setFloatBar(null);
+      return;
+    }
+    const rect = range.getBoundingClientRect();
+    setFloatBar({
+      text,
+      top: Math.max(12, rect.top - 48),
+      left: Math.min(window.innerWidth - 150, Math.max(120, rect.left + rect.width / 2)),
+    });
+  }
+
+  const pageSize = reader?.limit || 50;
+  const totalPages = reader ? Math.max(1, Math.ceil(reader.total_units / pageSize)) : 1;
+  const currentPage = Math.floor(offset / pageSize) + 1;
+
+  useEffect(() => {
+    setJumpInput(String(currentPage));
+  }, [currentPage]);
+
+  const pageNumbers = useMemo(() => {
+    if (totalPages <= 1) return [1];
+    const set = new Set<number>([1, totalPages, currentPage]);
+    if (currentPage > 1) set.add(currentPage - 1);
+    if (currentPage < totalPages) set.add(currentPage + 1);
+    return Array.from(set).sort((a, b) => a - b);
+  }, [currentPage, totalPages]);
+
+  function goToPage(page: number) {
+    const clamped = Math.min(totalPages, Math.max(1, page));
+    setFloatBar(null);
+    onChangeOffset((clamped - 1) * pageSize);
+  }
+
+  function handleJumpSubmit(event: FormEvent) {
+    event.preventDefault();
+    const parsed = Number.parseInt(jumpInput, 10);
+    if (!Number.isNaN(parsed)) goToPage(parsed);
+  }
 
   const currentChapterIndex = chapters.findIndex(c => c.id === chapterId);
   const currentChapter = currentChapterIndex >= 0 ? chapters[currentChapterIndex] : null;
@@ -247,72 +425,102 @@ export default function ReaderWorkspace({
 
             {/* Aligned Bilingual Passage Rows */}
             {reader && (
-              <div id="reading-content" className={`reader-pairs reader-font-${readerFontSize}`}>
+              <div
+                id="reading-content"
+                ref={readingRef}
+                onMouseUp={handleTextSelection}
+                onKeyUp={handleTextSelection}
+                className={`reader-pairs reader-font-${readerFontSize}`}
+              >
                 {reader.units.map(unit => {
                   const isHighlighted = Boolean(highlights[unit.unit_id]);
                   const isSelected = selectedUnitId === unit.unit_id;
+                  const rawOrigParas = formatReaderParagraphs(unit.original);
+                  const rawTransParas = unit.translated
+                    ? formatReaderParagraphs(unit.translated)
+                    : ["— (Chưa có bản dịch)"];
+                  // In parallel mode, only split into sub-rows when both sides have matching paragraph counts;
+                  // otherwise keep the unit as one paired row so left and right never drift out of alignment.
+                  const canAlignSubRows =
+                    readMode !== "parallel" || rawOrigParas.length === rawTransParas.length;
+                  const origParas = canAlignSubRows ? rawOrigParas : [rawOrigParas.join(" ")];
+                  const transParas = canAlignSubRows ? rawTransParas : [rawTransParas.join(" ")];
+                  const rowCount =
+                    readMode === "parallel"
+                      ? origParas.length
+                      : readMode === "original"
+                      ? origParas.length
+                      : transParas.length;
+
+                  const handleParaClick = () => {
+                    const sel = window.getSelection();
+                    if (sel && !sel.isCollapsed) return;
+                    setSelectedUnitId(isSelected ? null : unit.unit_id);
+                  };
+
                   return (
                     <div
                       key={unit.unit_id}
                       id={`unit-${unit.unit_id}`}
-                      className={`reader-pair${readMode !== "parallel" ? " is-single" : ""}`}
+                      className="reader-unit-block"
                     >
-                      {readMode !== "vietnamese" && (
-                        <div className="reader-col">
-                          <p
-                            onClick={() => setSelectedUnitId(isSelected ? null : unit.unit_id)}
-                            className={`reader-passage${isHighlighted || isSelected ? " is-highlighted-orig" : ""}`}
+                      {Array.from({ length: rowCount }).map((_, pIdx) => {
+                        const origText = origParas[pIdx] || "";
+                        const transText = transParas[pIdx] || "";
+                        return (
+                          <div
+                            key={`${unit.unit_id}-${pIdx}`}
+                            className={`reader-pair${readMode !== "parallel" ? " is-single" : ""}`}
                           >
-                            {unit.original}
-                          </p>
-                          {(isSelected || isHighlighted) && (
-                            <div className="reader-unit-actions">
-                              <button
-                                type="button"
-                                onClick={() => onAskAboutPassage(unit.original)}
-                                className="reader-unit-btn is-primary"
-                              >
-                                Ask AI about this passage
-                              </button>
-                              <span className="reader-unit-sep" aria-hidden="true">|</span>
-                              <button
-                                type="button"
-                                onClick={() => void onToggleHighlight(unit.unit_id)}
-                                className="reader-unit-btn"
-                              >
-                                {isHighlighted ? "Remove highlight" : "Highlight"}
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      )}
-                      {readMode !== "original" && (
-                        <div className="reader-col">
-                          <p
-                            onClick={() => setSelectedUnitId(isSelected ? null : unit.unit_id)}
-                            className={`reader-passage${isHighlighted || isSelected ? " is-highlighted-vi" : ""}`}
+                            {readMode !== "vietnamese" && (
+                              <div className="reader-col">
+                                {origText && (
+                                  <p
+                                    onClick={handleParaClick}
+                                    className={`reader-passage${isHighlighted || isSelected ? " is-highlighted-orig" : ""}`}
+                                  >
+                                    {renderMarkedText(origText, wordMarks)}
+                                  </p>
+                                )}
+                              </div>
+                            )}
+                            {readMode !== "original" && (
+                              <div className="reader-col">
+                                {transText && (
+                                  <p
+                                    onClick={handleParaClick}
+                                    className={`reader-passage${isHighlighted || isSelected ? " is-highlighted-vi" : ""}`}
+                                  >
+                                    {renderMarkedText(transText, wordMarks)}
+                                  </p>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+
+                      {(isSelected || isHighlighted) && (
+                        <div className="reader-unit-actions">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onAskAboutPassage(
+                                readMode === "vietnamese" ? unit.translated || unit.original : unit.original,
+                              )
+                            }
+                            className="reader-unit-btn is-primary"
                           >
-                            {unit.translated || "— (Chưa có bản dịch)"}
-                          </p>
-                          {readMode === "vietnamese" && (isSelected || isHighlighted) && (
-                            <div className="reader-unit-actions">
-                              <button
-                                type="button"
-                                onClick={() => onAskAboutPassage(unit.translated || unit.original)}
-                                className="reader-unit-btn is-primary"
-                              >
-                                Ask AI about this passage
-                              </button>
-                              <span className="reader-unit-sep" aria-hidden="true">|</span>
-                              <button
-                                type="button"
-                                onClick={() => void onToggleHighlight(unit.unit_id)}
-                                className="reader-unit-btn"
-                              >
-                                {isHighlighted ? "Remove highlight" : "Highlight"}
-                              </button>
-                            </div>
-                          )}
+                            Hỏi AI về đoạn này
+                          </button>
+                          <span className="reader-unit-sep" aria-hidden="true">|</span>
+                          <button
+                            type="button"
+                            onClick={() => void onToggleHighlight(unit.unit_id)}
+                            className="reader-unit-btn"
+                          >
+                            {isHighlighted ? "Bỏ đánh dấu đoạn" : "Đánh dấu đoạn"}
+                          </button>
                         </div>
                       )}
                     </div>
@@ -321,16 +529,124 @@ export default function ReaderWorkspace({
               </div>
             )}
 
-            {reader && reader.total_units > 50 && (
-              <div className="actions">
-                <button className="button quiet compact" disabled={offset === 0} onClick={() => onChangeOffset(Math.max(0, offset - 50))}>
-                  Previous passages
+            {/* Floating Mini-Toolbar for Word/Phrase Highlight & Underline */}
+            {floatBar && (
+              <div
+                className="reader-float-tools"
+                role="toolbar"
+                aria-label="Công cụ đánh dấu từ"
+                style={{ top: floatBar.top, left: floatBar.left }}
+                onMouseDown={e => e.preventDefault()}
+              >
+                <button
+                  type="button"
+                  title="Tô vàng"
+                  aria-label="Tô vàng"
+                  className="reader-tool-dot is-yellow"
+                  onClick={() => applyWordMark("yellow")}
+                />
+                <button
+                  type="button"
+                  title="Tô xanh"
+                  aria-label="Tô xanh"
+                  className="reader-tool-dot is-green"
+                  onClick={() => applyWordMark("green")}
+                />
+                <button
+                  type="button"
+                  title="Tô hồng"
+                  aria-label="Tô hồng"
+                  className="reader-tool-dot is-pink"
+                  onClick={() => applyWordMark("pink")}
+                />
+                <span className="reader-tool-sep" aria-hidden="true" />
+                <button
+                  type="button"
+                  title="Gạch chân"
+                  aria-label="Gạch chân"
+                  className="reader-tool-btn is-ul"
+                  onClick={() => applyWordMark("underline")}
+                >
+                  U
                 </button>
-                <span className="small muted">{offset + 1}–{Math.min(offset + 50, reader.total_units)} of {reader.total_units}</span>
-                <button className="button quiet compact" disabled={offset + 50 >= reader.total_units} onClick={() => onChangeOffset(offset + 50)}>
-                  Next passages
+                <button
+                  type="button"
+                  title="Hỏi AI"
+                  className="reader-tool-btn"
+                  onClick={() => {
+                    const text = floatBar.text;
+                    setFloatBar(null);
+                    onAskAboutPassage(text);
+                  }}
+                >
+                  Hỏi AI
                 </button>
+                {wordMarks.some(m => m.text.toLowerCase() === floatBar.text.toLowerCase()) && (
+                  <button
+                    type="button"
+                    title="Xóa đánh dấu"
+                    className="reader-tool-btn is-clear"
+                    onClick={removeWordMark}
+                  >
+                    Xóa
+                  </button>
+                )}
               </div>
+            )}
+
+            {/* Book-style Page Pager: < 1 2 [ jump ] ... N > */}
+            {reader && totalPages > 1 && (
+              <nav className="reader-pager" aria-label="Phân trang đoạn đọc">
+                <button
+                  type="button"
+                  className="reader-pager-btn"
+                  disabled={currentPage <= 1}
+                  onClick={() => goToPage(currentPage - 1)}
+                  aria-label="Trang trước"
+                >
+                  &lt;
+                </button>
+
+                {pageNumbers.map((num, idx) => {
+                  const prev = pageNumbers[idx - 1];
+                  const showGap = prev !== undefined && num - prev > 1;
+                  return (
+                    <span key={num} className="reader-pager-group">
+                      {showGap && <span className="reader-pager-dots">…</span>}
+                      <button
+                        type="button"
+                        className={`reader-pager-btn${num === currentPage ? " is-active" : ""}`}
+                        onClick={() => goToPage(num)}
+                      >
+                        {num}
+                      </button>
+                    </span>
+                  );
+                })}
+
+                <form onSubmit={handleJumpSubmit} className="reader-pager-jump">
+                  <input
+                    type="number"
+                    min={1}
+                    max={totalPages}
+                    value={jumpInput}
+                    onChange={e => setJumpInput(e.target.value)}
+                    aria-label="Nhảy tới trang"
+                    className="reader-pager-input"
+                  />
+                  <span>/ {totalPages}</span>
+                </form>
+
+                <button
+                  type="button"
+                  className="reader-pager-btn"
+                  disabled={currentPage >= totalPages}
+                  onClick={() => goToPage(currentPage + 1)}
+                  aria-label="Trang sau"
+                >
+                  &gt;
+                </button>
+              </nav>
             )}
 
             {/* Chapter Footer Navigation */}

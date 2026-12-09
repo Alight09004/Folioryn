@@ -2,7 +2,7 @@
 import json
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import select
+from sqlalchemy import case, select
 from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.auth import owner_id, owned_book
@@ -69,7 +69,10 @@ def conversation_messages(conversation_id: str, limit: int = Query(100, ge=1, le
     conversation = _conversation(db, conversation_id)
     rows = db.scalars(select(ConversationMessage).where(
         ConversationMessage.conversation_id == conversation_id).order_by(
-        ConversationMessage.created_at, ConversationMessage.id).limit(limit)).all()
+        ConversationMessage.created_at,
+        case((ConversationMessage.role == "user", 0), else_=1),
+        ConversationMessage.id,
+    ).limit(limit)).all()
     from app.services.citation_provenance import locator_for_span
     messages = []
     for row in rows:
@@ -102,6 +105,15 @@ def ask_question(request: AskRequest, db: Session = Depends(get_db)):
     book = db.get(Book, request.book_id)
     if book.canonical_version:
         args["canonical_version"] = book.canonical_version
+    if request.conversation_id:
+        prior_rows = db.scalars(select(ConversationMessage).where(
+            ConversationMessage.conversation_id == request.conversation_id).order_by(
+            ConversationMessage.created_at.desc(),
+            case((ConversationMessage.role == "assistant", 0), else_=1),
+            ConversationMessage.id.desc(),
+        ).limit(4)).all()
+        if prior_rows:
+            args["history"] = [{"role": row.role, "content": row.content} for row in reversed(prior_rows)]
     result = ask_book(**args)
     from app.services.citation_provenance import locator_for_span
     for citation in result.get("citations", []):

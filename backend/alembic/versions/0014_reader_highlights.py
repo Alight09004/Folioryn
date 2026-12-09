@@ -3,8 +3,8 @@
 from alembic import op
 import sqlalchemy as sa
 
-revision = "0008_reader_highlights"
-down_revision = "0007_private_workspace"
+revision = "0014_reader_highlights"
+down_revision = "0013_translation_source_version"
 branch_labels = None
 depends_on = None
 

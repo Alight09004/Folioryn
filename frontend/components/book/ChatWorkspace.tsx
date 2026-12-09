@@ -168,13 +168,23 @@ export default function ChatWorkspace({
                         <p>{message.content}</p>
                       </div>
                     </div>
-                  ) : (
+                  ) : (() => {
+                    const isIncomplete = message.status === "incomplete_generation";
+                    const isInsufficient = message.status === "insufficient_evidence";
+                    const hasCitations = Boolean(message.citations && message.citations.length > 0);
+                    const isVerified = !isIncomplete && !isInsufficient && hasCitations;
+                    const badgeLabel = isIncomplete
+                      ? "Chưa hoàn chỉnh"
+                      : isVerified
+                        ? "Grounded"
+                        : "Chưa đủ căn cứ";
+                    return (
                     <article className="chat-msg-assistant" key={message.id || index}>
                       <div className="chat-assistant-head">
                         <span className="preview-mark" aria-hidden="true">F</span>
                         <strong>Folioryn</strong>
-                        <span className={`lib-status-pill ${message.status === "insufficient_evidence" ? "is-warning" : "is-success"}`}>
-                          {message.status === "insufficient_evidence" ? "Chưa đủ căn cứ" : "Grounded"}
+                        <span className={`lib-status-pill ${isVerified ? "is-success" : "is-warning"}`}>
+                          {badgeLabel}
                         </span>
                       </div>
 
@@ -214,7 +224,21 @@ export default function ChatWorkspace({
                         </button>
                       </div>
                     </article>
-                  ),
+                    );
+                  })(),
+                )}
+
+                {busy && (
+                  <article className="chat-msg-assistant" aria-label="Đang trả lời">
+                    <div className="chat-assistant-head">
+                      <span className="preview-mark" aria-hidden="true">F</span>
+                      <strong>Folioryn</strong>
+                      <span className="lib-status-pill is-processing">Đang tìm dẫn chứng…</span>
+                    </div>
+                    <div className="chat-assistant-body">
+                      <p className="muted">Đang đối chiếu văn bản gốc và tổng hợp câu trả lời có trích dẫn…</p>
+                    </div>
+                  </article>
                 )}
               </div>
             </div>

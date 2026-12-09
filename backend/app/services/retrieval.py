@@ -215,6 +215,7 @@ def search_book(
     return sorted(results, key=lambda item: item["score"], reverse=True)[:limit]
 
 
+@with_qdrant
 def delete_book_vectors(book_id: str, owner_id: str | None = None) -> None:
     """Remove all indexed Qdrant points for a book across active and legacy collections."""
     client = get_qdrant_client()

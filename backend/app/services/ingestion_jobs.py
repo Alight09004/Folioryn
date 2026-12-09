@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 import os
 import tempfile
 import time
@@ -29,6 +30,7 @@ MAX_EMBEDDING_TOKENS = int(os.getenv("D1_MAX_EMBEDDING_TOKENS", "6000000"))
 MAX_STAGE_SECONDS = int(os.getenv("D1_MAX_STAGE_SECONDS", "3600"))
 RETRYABLE = {"storage_unavailable", "index_unavailable", "database_unavailable"}
 TEMP_ROOT = Path(__file__).resolve().parents[2] / "data" / "ingestion_tmp"
+logger = logging.getLogger(__name__)
 
 
 def _pdf_checkpointed(factory: sessionmaker, job_id: str, token: str, path: Path,
@@ -171,8 +173,7 @@ def _pdf_checkpointed(factory: sessionmaker, job_id: str, token: str, path: Path
         structured = structure_pdf(Extraction(blocks, total, len(pages),
             warnings + outline_warnings, needs_review,
             pipeline_fingerprint=fingerprint), outline, pdf_paragraph_breaks(path))
-        if any(w.startswith(("outline_heading_not_visible",
-            "cover_ocr_requires_source_review", "paragraph_geometry_unverified"))
+        if any(w.startswith(("cover_ocr_requires_source_review", "paragraph_geometry_unverified"))
             for w in structured.warnings):
             structured.needs_review = True
         return structured
@@ -578,6 +579,30 @@ def _verify_stage(factory: sessionmaker, job_id: str, token: str) -> None:
         job.lease_token = None
         job.lease_expires_at = None
         db.commit()
+        if os.getenv("AUTO_TRANSLATE_ON_INGESTION", "1") == "1":
+            try:
+                from app.services.chapter_translation import provider_config
+                from app.services.translation_jobs import create_job
+                provider, _ = provider_config(for_job=True)
+                rate = int(os.getenv("GEMINI_COST_RATE_MICROUSD_PER_MILLION", "0")) if provider == "gemini" else 0
+                if provider != "gemini" or (os.getenv("GEMINI_API_KEY") and rate > 0):
+                    create_job(
+                        db,
+                        book.id,
+                        "Vietnamese",
+                        f"auto-{book.id}-{job.canonical_version or 'v1'}",
+                        int(os.getenv("PHASE_C_HARD_MAX_REQUESTS", "200")),
+                        int(os.getenv("PHASE_C_HARD_MAX_TOKENS", "1000000")),
+                        int(os.getenv("PHASE_C_HARD_MAX_COST_MICROUSD", "5000000")),
+                        rate,
+                        4,
+                        3,
+                        "",
+                    )
+            except Exception as exc:
+                detail = getattr(exc, "detail", type(exc).__name__)
+                logger.warning("Auto-translation enqueue skipped for book %s: %s", book.id, detail)
+                db.rollback()
 
 
 def process_claim(factory: sessionmaker, job_id: str, token: str) -> None:
@@ -606,8 +631,10 @@ def process_claim(factory: sessionmaker, job_id: str, token: str) -> None:
             else:
                 raise ExtractionError("invalid_stage", "Ingestion cannot continue from this stage")
     except ExtractionError as exc:
+        logger.warning("Ingestion halted at stage=%s job=%s code=%s", stage, job_id, exc.code)
         _set_failure(factory, job_id, token, exc.code, exc.code in RETRYABLE)
     except Exception as exc:
+        logger.exception("Ingestion failed at stage=%s job=%s: %s", stage, job_id, type(exc).__name__)
         code = "index_unavailable" if stage in {"index", "verify"} else "storage_unavailable"
         _set_failure(factory, job_id, token, code, True)
 

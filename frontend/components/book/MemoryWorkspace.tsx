@@ -24,7 +24,7 @@ type CategoryTab = "all" | "glossary" | "characters" | "proposals";
 
 type EditTarget =
   | { kind: "glossary"; item: Glossary; translation: string; locked: boolean }
-  | { kind: "character"; item: Character; factValue: string };
+  | { kind: "character"; item: Character; factValue: string; approved: boolean };
 
 const FACT_KIND_LABELS: Record<string, string> = {
   pronoun: "Xưng hô",
@@ -34,17 +34,52 @@ const FACT_KIND_LABELS: Record<string, string> = {
   attribute: "Thuộc tính",
 };
 
+function formatFactKeyLabel(kind: string, key: string): string {
+  const clean = (key || "").trim();
+  const low = clean.toLowerCase();
+  if (!clean || low === kind.toLowerCase()) return FACT_KIND_LABELS[kind] || kind;
+  if (low === "gender") return "Giới tính";
+  if (low === "roommate") return "Bạn cùng phòng";
+  return clean;
+}
+
+function stripUuidCitations(text: string): string {
+  return text
+    .replace(/\[[0-9a-f-]{8,}(?:,\s*[0-9a-f-]{8,})*\]/gi, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
 function formatProposalSummary(item: Proposal): { title: string; detail: string } {
   const p = item.payload || {};
+  if (item.kind === "summary") {
+    const count = typeof p.covered_count === "number" ? p.covered_count : null;
+    const title = count ? `Tóm tắt mạch truyện (${count} đoạn)` : "Tóm tắt mạch truyện";
+    const rawSummary = typeof p.summary === "string" ? stripUuidCitations(p.summary) : "";
+    return {
+      title,
+      detail: rawSummary || "Bản tóm tắt ngữ cảnh chương phục vụ dịch nhất quán.",
+    };
+  }
+  if (item.kind === "glossary") {
+    const title =
+      (typeof p.source_term === "string" && p.source_term) ||
+      (typeof p.term === "string" && p.term) ||
+      "Đề xuất thuật ngữ";
+    const detail =
+      (typeof p.translation === "string" && p.translation) ||
+      "Chờ bổ sung bản dịch tiếng Việt";
+    return { title, detail };
+  }
   const title =
-    (typeof p.source_term === "string" && p.source_term) ||
     (typeof p.character_name === "string" && p.character_name) ||
     (typeof p.term === "string" && p.term) ||
-    (item.kind === "glossary" ? "Đề xuất thuật ngữ" : "Đề xuất nhân vật");
-  const detail =
-    (typeof p.translation === "string" && p.translation) ||
-    (typeof p.fact_value === "string" && p.fact_value) ||
-    JSON.stringify(p);
+    "Đề xuất nhân vật";
+  const factKind = typeof p.fact_kind === "string" ? FACT_KIND_LABELS[p.fact_kind] || p.fact_kind : "";
+  const factValue = typeof p.fact_value === "string" ? p.fact_value : "";
+  const detail = factValue
+    ? `${factKind ? `${factKind}: ` : ""}${factValue}`
+    : "Nhân vật xuất hiện trong chương (chưa có quy tắc xưng hô cụ thể)";
   return { title, detail };
 }
 
@@ -198,7 +233,7 @@ export default function MemoryWorkspace({
           body: JSON.stringify({
             fact_value: editTarget.factValue.trim(),
             valid_until: null,
-            approval: "approved",
+            approval: editTarget.approved ? "approved" : "suggested",
             provenance: "user",
           }),
         });
@@ -218,16 +253,34 @@ export default function MemoryWorkspace({
             {bookAuthor ? ` · ${bookAuthor}` : ""}
           </span>
         </div>
-        <button
-          type="button"
-          className="button"
-          onClick={() => {
-            setAddKind(activeTab === "characters" ? "character" : "glossary");
-            setAddOpen(true);
-          }}
-        >
-          + Thêm mục nhớ
-        </button>
+        <div className="mem-row-actions">
+          <button
+            type="button"
+            className="button secondary"
+            disabled={busy}
+            onClick={() =>
+              void act(async () => {
+                await api(
+                  `/translation/books/${bookId}/memory/extract?target_language=${encodeURIComponent(TARGET_LANGUAGE)}`,
+                  { method: "POST" },
+                );
+                onReloadMemory();
+              })
+            }
+          >
+            {busy ? "Đang quét…" : "Quét nhân vật & thuật ngữ"}
+          </button>
+          <button
+            type="button"
+            className="button"
+            onClick={() => {
+              setAddKind(activeTab === "characters" ? "character" : "glossary");
+              setAddOpen(true);
+            }}
+          >
+            + Thêm mục nhớ
+          </button>
+        </div>
       </header>
 
       <div className="mem-content">
@@ -357,6 +410,7 @@ export default function MemoryWorkspace({
                   <tr>
                     <th>Thuật ngữ / Nhân vật</th>
                     <th>Bản dịch / Quy tắc tiếng Việt</th>
+                    <th>Xưng hô / Ngữ cảnh</th>
                     <th>Phân loại</th>
                     <th>Xuất hiện</th>
                     <th>Trạng thái</th>
@@ -371,6 +425,9 @@ export default function MemoryWorkspace({
                       </td>
                       <td>
                         <span className="mem-reading">{item.translation}</span>
+                      </td>
+                      <td className="mem-meta">
+                        {item.locked ? "Giữ nguyên từ ngữ" : "—"}
                       </td>
                       <td>
                         <span className="mem-pill is-neutral">Thuật ngữ</span>
@@ -388,21 +445,46 @@ export default function MemoryWorkspace({
                         )}
                       </td>
                       <td className="is-right">
-                        <button
-                          type="button"
-                          className="mem-action-btn"
-                          disabled={busy}
-                          onClick={() =>
-                            setEditTarget({
-                              kind: "glossary",
-                              item,
-                              translation: item.translation,
-                              locked: item.locked,
-                            })
-                          }
-                        >
-                          Sửa
-                        </button>
+                        <span className="mem-row-actions">
+                          {(!item.locked || item.approval !== "approved") && (
+                            <button
+                              type="button"
+                              className="mem-action-btn"
+                              disabled={busy}
+                              onClick={() =>
+                                void act(async () => {
+                                  await api(`/translation/books/${bookId}/glossary/${item.id}`, {
+                                    method: "PUT",
+                                    body: JSON.stringify({
+                                      translation: item.translation,
+                                      locked: true,
+                                      approval: "approved",
+                                      provenance: "user",
+                                    }),
+                                  });
+                                  onReloadMemory();
+                                })
+                              }
+                            >
+                              Duyệt &amp; Khóa
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="mem-action-btn is-muted"
+                            disabled={busy}
+                            onClick={() =>
+                              setEditTarget({
+                                kind: "glossary",
+                                item,
+                                translation: item.translation,
+                                locked: item.locked,
+                              })
+                            }
+                          >
+                            Sửa
+                          </button>
+                        </span>
                       </td>
                     </tr>
                   ))}
@@ -414,9 +496,9 @@ export default function MemoryWorkspace({
                       </td>
                       <td>
                         <span className="mem-reading">{item.fact_value}</span>
-                        {item.fact_key && item.fact_key !== item.fact_kind && (
-                          <span className="mem-subkey">{item.fact_key}</span>
-                        )}
+                      </td>
+                      <td className="mem-meta">
+                        {formatFactKeyLabel(item.fact_kind, item.fact_key)}
                       </td>
                       <td>
                         <span className="mem-pill is-neutral">
@@ -434,20 +516,46 @@ export default function MemoryWorkspace({
                         )}
                       </td>
                       <td className="is-right">
-                        <button
-                          type="button"
-                          className="mem-action-btn"
-                          disabled={busy}
-                          onClick={() =>
-                            setEditTarget({
-                              kind: "character",
-                              item,
-                              factValue: item.fact_value,
-                            })
-                          }
-                        >
-                          Sửa
-                        </button>
+                        <span className="mem-row-actions">
+                          {item.approval !== "approved" && (
+                            <button
+                              type="button"
+                              className="mem-action-btn"
+                              disabled={busy}
+                              onClick={() =>
+                                void act(async () => {
+                                  await api(`/translation/books/${bookId}/characters/${item.id}`, {
+                                    method: "PUT",
+                                    body: JSON.stringify({
+                                      fact_value: item.fact_value,
+                                      valid_until: null,
+                                      approval: "approved",
+                                      provenance: "user",
+                                    }),
+                                  });
+                                  onReloadMemory();
+                                })
+                              }
+                            >
+                              Duyệt
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="mem-action-btn is-muted"
+                            disabled={busy}
+                            onClick={() =>
+                              setEditTarget({
+                                kind: "character",
+                                item,
+                                factValue: item.fact_value,
+                                approved: true,
+                              })
+                            }
+                          >
+                            Sửa
+                          </button>
+                        </span>
                       </td>
                     </tr>
                   ))}
@@ -463,9 +571,15 @@ export default function MemoryWorkspace({
                         <td>
                           <span className="mem-reading">{summary.detail}</span>
                         </td>
+                        <td className="mem-meta">—</td>
                         <td>
                           <span className="mem-pill is-neutral">
-                            Đề xuất AI · {item.kind === "glossary" ? "Thuật ngữ" : "Nhân vật"}
+                            Đề xuất AI ·{" "}
+                            {item.kind === "glossary"
+                              ? "Thuật ngữ"
+                              : item.kind === "summary"
+                              ? "Tóm tắt"
+                              : "Nhân vật"}
                           </span>
                         </td>
                         <td className="mem-meta">—</td>
@@ -728,7 +842,14 @@ export default function MemoryWorkspace({
                     <input value={editTarget.item.character_name} disabled />
                   </div>
                   <div className="field">
-                    <label htmlFor="mem-edit-fact">Quy tắc tiếng Việt</label>
+                    <label>Loại quy tắc &amp; Ngữ cảnh</label>
+                    <input
+                      value={`${FACT_KIND_LABELS[editTarget.item.fact_kind] || editTarget.item.fact_kind} · ${formatFactKeyLabel(editTarget.item.fact_kind, editTarget.item.fact_key)}`}
+                      disabled
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="mem-edit-fact">Giá trị / Cách xưng hô tiếng Việt</label>
                     <input
                       id="mem-edit-fact"
                       required
@@ -738,6 +859,28 @@ export default function MemoryWorkspace({
                       }
                     />
                   </div>
+                  <div className="mem-modal-switch">
+                    {["Nữ", "Nam", 'Xưng "cô" – "em"', 'Xưng "ông" – "cháu"', 'Xưng "tôi" – "bạn"'].map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        className="mem-tab"
+                        onClick={() => setEditTarget({ ...editTarget, factValue: preset })}
+                      >
+                        {preset}
+                      </button>
+                    ))}
+                  </div>
+                  <label className="mem-check-row">
+                    <input
+                      type="checkbox"
+                      checked={editTarget.approved}
+                      onChange={(event) =>
+                        setEditTarget({ ...editTarget, approved: event.target.checked })
+                      }
+                    />
+                    <span>Duyệt quy tắc này để AI áp dụng khi dịch</span>
+                  </label>
                 </>
               )}
 

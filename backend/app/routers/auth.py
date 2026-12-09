@@ -15,7 +15,9 @@ from app.core.auth import (COOKIE, EMAIL, SESSION_DAYS, authenticated_db, new_se
                            owner_id, password_hash, validate_browser_mutation, verify_password)
 from app.core.database import get_db
 from app.models import (Book, CharacterFact, Conversation, ConversationMessage,
-                        GlossaryEntry, LoginSession, ReaderHighlight, User)
+                        ExtractionRun, GlossaryEntry, LoginSession,
+                        ReaderHighlight, SourceReprocessJob, User)
+from app.models.translation import TranslationUsageAccount
 from app.services.book_processing import delete_book_records
 from app.services.retrieval import delete_book_vectors
 from app.services.storage import delete_file
@@ -274,6 +276,10 @@ def delete_me(response: Response, body: AccountDelete = Body(...), db: Session =
         except Exception as exc:
             logger.warning("Vector cleanup failed during account deletion (%s): %s", book_id, type(exc).__name__)
 
+    db.execute(delete(ReaderHighlight).where(ReaderHighlight.owner_id == user.id))
+    db.execute(delete(TranslationUsageAccount).where(TranslationUsageAccount.owner_id == user.id))
+    db.execute(delete(SourceReprocessJob).where(SourceReprocessJob.owner_id == user.id))
+    db.execute(delete(ExtractionRun).where(ExtractionRun.owner_id == user.id))
     db.execute(delete(LoginSession).where(LoginSession.user_id == user.id))
     db.delete(user)
     db.commit()

@@ -58,6 +58,18 @@ def create_job(db: Session, book_id: str, language: str, request_key: str | None
         Chapter.book_id == book_id, Chapter.canonical_version == book.canonical_version,
         SourceUnit.translate_default.is_(True))) or 0
     if not total:
+        # Recover books whose prose sections were misclassified as front_matter.
+        prose_units = db.scalars(select(SourceUnit).join(Chapter).where(
+            Chapter.book_id == book_id, Chapter.canonical_version == book.canonical_version,
+            SourceUnit.document_role.notin_(("page_label", "contents")))).all()
+        if prose_units:
+            chapter_ids = {u.chapter_id for u in prose_units}
+            for u in prose_units:
+                u.translate_default = True
+            for ch in db.scalars(select(Chapter).where(Chapter.id.in_(chapter_ids))).all():
+                ch.translate_default = True
+            total = len(prose_units)
+    if not total:
         raise HTTPException(409, "Book has no translation units")
     job = TranslationJob(id=str(uuid.uuid4()), book_id=book_id, target_language=language, provider=provider, model=model,
         prompt_version=PROMPT_VERSION, source_hash=source_hash,

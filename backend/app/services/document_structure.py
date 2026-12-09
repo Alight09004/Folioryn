@@ -185,7 +185,13 @@ def structure_pdf(extracted: Extraction, outline: list[Heading],
         first_main_page = min((item.page for item in effective_headings if _fold(item.title) != "contents"), default=1)
         cover_evidence = (page == 1 and first_main_page > 1 and
                           original.locator.get("extraction_method") == "ocr")
-        page_role = "contents" if is_toc else "cover" if cover_evidence else "main" if main_seen else "front_matter" if effective_headings else "unclassified"
+        page_role = (
+            "contents" if is_toc
+            else "cover" if cover_evidence
+            else "main" if main_seen
+            else "front_matter" if (effective_headings and page < first_main_page)
+            else "unclassified"
+        )
         if page_role == "main" and back_seen:
             page_role = "back_matter"
         first = 0
