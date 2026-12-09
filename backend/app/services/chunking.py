@@ -12,7 +12,13 @@ class TextChunk:
 
 
 CHAPTER_PATTERN = re.compile(
-    r"(?im)^[ \t]*(?:chapter|chương)\s+\d+[^\r\n]*"
+    r"(?im)^[ \t]*(?:"
+    r"(?:chapter|chương)\s+\d+[^\r\n]*"
+    r"|第[一二三四五六七八九十百千0-9０-９]+[章話節回巻部編][^\r\n]*"
+    r"|(?:序章|終章|プロローグ|エピローグ)[^\r\n]*"
+    r"|제\s*\d+\s*[장화편부][^\r\n]*"
+    r"|(?:프롤로그|에필로그)[^\r\n]*"
+    r")"
 )
 
 

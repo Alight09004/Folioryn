@@ -2,7 +2,7 @@
 
 import { FormEvent, ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import type { Chapter, ReaderHighlight, ReaderPage, UserPreferences } from "@/lib/types";
-import { TARGET_LANGUAGE, chapterRole, sourceLocation } from "@/components/book/bookHelpers";
+import { TARGET_LANGUAGE, bcp47Lang, chapterRole, sourceLocation } from "@/components/book/bookHelpers";
 
 type WordMarkStyle = "yellow" | "green" | "pink" | "underline";
 type WordMark = { id: string; text: string; style: WordMarkStyle };
@@ -93,6 +93,7 @@ export type CitationBanner = {
 type ReaderWorkspaceProps = {
   bookTitle: string;
   bookLangLabel: string;
+  sourceLanguage?: string | null;
   chapters: Chapter[];
   chapterId: string;
   reader: ReaderPage | null;
@@ -112,6 +113,7 @@ type ReaderWorkspaceProps = {
 export default function ReaderWorkspace({
   bookTitle,
   bookLangLabel,
+  sourceLanguage,
   chapters,
   chapterId,
   reader,
@@ -396,9 +398,6 @@ export default function ReaderWorkspace({
         <main className="reader-main">
           <div className="reader-main-inner">
             {error && <p className="status error" role="alert">{error}</p>}
-            {currentChapter?.structure_confidence === "unverified" && (
-              <p className="small muted">Ranh giới phần này được suy ra từ văn bản và chưa được đối chiếu với bản gốc.</p>
-            )}
             {citation && (
               <aside className="panel" aria-label="Verified source passage">
                 <p className="eyebrow">Verified source passage</p>
@@ -476,6 +475,7 @@ export default function ReaderWorkspace({
                               <div className="reader-col">
                                 {origText && (
                                   <p
+                                    lang={bcp47Lang(sourceLanguage)}
                                     onClick={handleParaClick}
                                     className={`reader-passage${isHighlighted || isSelected ? " is-highlighted-orig" : ""}`}
                                   >

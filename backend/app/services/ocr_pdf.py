@@ -6,6 +6,7 @@ import os
 import subprocess
 import tempfile
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 import pdfplumber
@@ -13,6 +14,77 @@ import pypdfium2 as pdfium
 
 from app.services.parsers.base import ExtractionError, ParsedBlock
 from app.services.parsers.pdf import _image_coverage
+from app.services.source_language import script_profile
+
+
+@lru_cache(maxsize=4)
+def available_ocr_languages(executable: str | None = None) -> set[str]:
+    """Return the set of Tesseract language packs installed in the current runtime."""
+    exe = executable or os.getenv("OCR_TESSERACT_EXE", "tesseract")
+    tessdata = os.getenv("OCR_TESSDATA_DIR")
+    args = [exe, "--list-langs"]
+    if tessdata:
+        args.extend(["--tessdata-dir", tessdata])
+    child_env = {"PATH": os.getenv("PATH", ""), "LC_ALL": os.getenv("LC_ALL", "C.UTF-8")}
+    if tessdata:
+        child_env["TESSDATA_PREFIX"] = tessdata
+    elif os.getenv("TESSDATA_PREFIX"):
+        child_env["TESSDATA_PREFIX"] = os.environ["TESSDATA_PREFIX"]
+    try:
+        proc = subprocess.run(args, capture_output=True, text=True, env=child_env, timeout=10, check=False)
+        if proc.returncode != 0:
+            return set()
+        lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        return {line for line in lines if not line.startswith("List of available languages")}
+    except OSError:
+        return set()
+
+
+_CJK_OCR_PACKS = {
+    "jpn", "jpn_vert", "kor", "kor_vert",
+    "chi_sim", "chi_sim_vert", "chi_tra", "chi_tra_vert",
+}
+
+
+def ensure_ocr_languages_available(language_spec: str) -> None:
+    """Fail safely when a required CJK OCR pack is missing instead of falling back to eng."""
+    requested = [part.strip() for part in language_spec.split("+") if part.strip()]
+    if not requested or not any(lang in _CJK_OCR_PACKS for lang in requested):
+        return
+    installed = available_ocr_languages()
+    if not installed:
+        return
+    missing = [lang for lang in requested if lang not in installed and lang != "eng"]
+    if missing:
+        raise ExtractionError(
+            "ocr_language_unavailable",
+            f"Required OCR language pack(s) unavailable: {', '.join(missing)}",
+        )
+
+
+def probe_image_script(image) -> str | None:
+    """Bounded script probe on a downscaled crop for image-only PDFs with unknown language."""
+    installed = available_ocr_languages()
+    cjk_packs = [p for p in ("jpn", "kor", "chi_sim", "chi_tra") if p in installed]
+    if not cjk_packs:
+        return None
+    probe_spec = "+".join(["eng"] + cjk_packs[:3])
+    sample = image.copy()
+    sample.thumbnail((1000, 1200))
+    try:
+        text, _ = _ocr(sample, probe_spec)
+    except ExtractionError:
+        return None
+    finally:
+        sample.close()
+    sp = script_profile(text)
+    if sp["kana"] >= 3:
+        return "ja"
+    if sp["hangul"] >= 5 and sp["kana"] == 0:
+        return "ko"
+    if sp["han"] >= 10:
+        return "zh"
+    return None
 
 
 @dataclass
@@ -56,6 +128,7 @@ def _scan_layout_warnings(image, page_number: int) -> list[str]:
 
 
 def _ocr(image, language: str) -> tuple[str, float | None]:
+    ensure_ocr_languages_available(language)
     executable = os.getenv("OCR_TESSERACT_EXE", "tesseract")
     tessdata = os.getenv("OCR_TESSDATA_DIR")
     args = [executable, "stdin", "stdout"]

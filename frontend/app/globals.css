@@ -911,7 +911,14 @@ h3 { font-size: 1rem; line-height: 1.4; font-weight: 600; }
 .reader-col-label { font-size: 12px; font-weight: 500; opacity: 0.75; }
 .reader-col-label.is-vi { color: var(--success); opacity: 1; }
 
-.reader-pairs { display: flex; flex-direction: column; gap: 22px; font-family: var(--font-reading, Georgia, serif); }
+.reader-pairs {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  font-family: var(--font-reading, "Noto Serif", "Noto Serif JP", "Noto Serif KR", "Noto Serif SC", "Noto Serif TC", "Yu Mincho", "Malgun Gothic", "PingFang SC", "Microsoft JhengHei", Georgia, serif);
+  line-break: strict;
+  overflow-wrap: anywhere;
+}
 .reader-unit-block { display: flex; flex-direction: column; gap: 14px; }
 .reader-font-sm { font-size: 16px; line-height: 28px; }
 .reader-font-md { font-size: 18px; line-height: 32px; }

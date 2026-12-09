@@ -374,6 +374,7 @@ export default function BookWorkspace({ bookId }: { bookId: string }) {
           <ReaderWorkspace
             bookTitle={bookTitle}
             bookLangLabel={bookLangLabel}
+            sourceLanguage={book?.source_language}
             chapters={chapters}
             chapterId={chapterId}
             reader={reader}

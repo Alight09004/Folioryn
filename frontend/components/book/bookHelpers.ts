@@ -40,10 +40,24 @@ export const ingestionStageName = (stage: string): string =>
 export const languageName = (code: string | null | undefined): string =>
   ({
     en: "English",
+    fr: "Français",
+    ja: "日本語 (Tiếng Nhật)",
+    ko: "한국어 (Tiếng Hàn)",
+    zh: "中文 (Tiếng Trung)",
+    "zh-cn": "简体中文 (Trung Giản thể)",
+    "zh-tw": "繁體中文 (Trung Phồn thể)",
     vi: "Tiếng Việt",
     mul: "Nhiều ngôn ngữ",
     und: "Chưa xác định",
-  }[code || "und"] || code || "Chưa xác định");
+  }[(code || "und").toLowerCase()] || code || "Chưa xác định");
+
+export const bcp47Lang = (code: string | null | undefined): string | undefined => {
+  const norm = (code || "").trim().toLowerCase();
+  if (!norm || norm === "und" || norm === "mul") return undefined;
+  if (norm === "zh-cn" || norm === "zh-hans") return "zh-Hans";
+  if (norm === "zh-tw" || norm === "zh-hant") return "zh-Hant";
+  return norm;
+};
 
 export const statusName = (status: string): string =>
   ({

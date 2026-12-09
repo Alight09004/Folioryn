@@ -9,6 +9,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tesseract-ocr-eng \
     tesseract-ocr-vie \
     tesseract-ocr-fra \
+    tesseract-ocr-jpn \
+    tesseract-ocr-jpn-vert \
+    tesseract-ocr-kor \
+    tesseract-ocr-kor-vert \
+    tesseract-ocr-chi-sim \
+    tesseract-ocr-chi-sim-vert \
+    tesseract-ocr-chi-tra \
+    tesseract-ocr-chi-tra-vert \
     && rm -rf /var/lib/apt/lists/*
 
 RUN useradd --create-home --shell /bin/bash folioryn-worker

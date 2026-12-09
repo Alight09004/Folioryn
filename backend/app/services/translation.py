@@ -83,8 +83,9 @@ Translate the text faithfully while preserving character voices, cultural nuance
 Rules:
 1. Translate accurately without summarizing or skipping parts.
 2. Read the surrounding context carefully before translating: distinguish proper names, honorifics, and personified entities (e.g., "Mr. Pneumonia" or titled figures) from literal common nouns so character names and personifications are rendered naturally and consistently.
-3. Keep character names, gender, pronouns, and core terminology consistent across all units.
-4. If context or Book Memory is provided, align the translation style, pronouns, and terminology with that context.
+3. For Japanese, Korean, and Chinese sources, pay close attention to honorifics (-san/-kun/-sama, -ssi/-nim), speech politeness registers, culturally specific kinship/address terms, and implied subjects; select natural Vietnamese pronouns that match character relationships without flattening nuance or applying rigid stereotypes.
+4. Keep character names, gender, pronouns, and core terminology consistent across all units.
+5. If context or Book Memory (glossary, character facts, chapter recaps, or prior translations) is provided, align the translation style, pronouns, and terminology with that context.
 """
 
 

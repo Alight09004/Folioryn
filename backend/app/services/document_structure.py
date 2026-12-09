@@ -133,7 +133,16 @@ def structure_pdf(extracted: Extraction, outline: list[Heading],
                     by_page.setdefault(item.page, []).append(item)
                 break
         inferred = []
-        heading_pattern = re.compile(r"^(?:chapter|part|book|chương|phần)\s+(?:\d+|[IVXLC]+)\b.{0,100}$", re.I)
+        heading_pattern = re.compile(
+            r"^(?:"
+            r"(?:chapter|part|book|chương|phần)\s+(?:\d+|[IVXLC]+)\b.{0,100}"
+            r"|第[一二三四五六七八九十百千0-9０-９]+[章話節回巻部編].{0,80}"
+            r"|(?:序章|終章|プロローグ|エピローグ).{0,60}"
+            r"|제\s*\d+\s*[장화편부].{0,80}"
+            r"|(?:프롤로그|에필로그).{0,60}"
+            r")$",
+            re.I,
+        )
         for block in extracted.blocks:
             page = block.locator.get("page")
             if isinstance(page, int):

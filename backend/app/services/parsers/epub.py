@@ -18,6 +18,30 @@ NS = {"c": "urn:oasis:names:tc:opendocument:xmlns:container",
 BLOCK_TAGS = {"p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "blockquote", "pre"}
 
 
+def _extract_element_text(element) -> str:
+    """Extract element text while formatting <ruby>/<rt> cleanly as base(reading) instead of spaces."""
+    parts: list[str] = []
+
+    def _walk(node) -> None:
+        tag = etree.QName(node).localname.lower() if isinstance(node.tag, str) else ""
+        if tag == "rp":
+            return
+        if tag == "rt":
+            rt_text = "".join(node.itertext()).strip()
+            if rt_text:
+                parts.append(f"({rt_text})")
+            return
+        if node.text:
+            parts.append(node.text)
+        for child in node:
+            _walk(child)
+            if child.tail:
+                parts.append(child.tail)
+
+    _walk(element)
+    return " ".join("".join(parts).split())
+
+
 def extract(path: Path, progress=None) -> Extraction:
     deadline = time.monotonic() + int(os.getenv("D1_MAX_STAGE_SECONDS", "3600"))
     with checked_archive(path) as archive:
@@ -77,7 +101,7 @@ def extract(path: Path, progress=None) -> Extraction:
                     continue
                 if tag in {"li", "blockquote"} and any(etree.QName(child).localname.lower() in BLOCK_TAGS for child in element):
                     continue
-                text = " ".join(" ".join(element.itertext()).split())
+                text = _extract_element_text(element)
                 if not text:
                     continue
                 kind = "heading" if tag.startswith("h") and tag[1:].isdigit() else "paragraph"
