@@ -17,7 +17,8 @@
 - Schedule a weekly `GET /ready` (or `get_collections()`) keepalive ping.
 - If a free cluster is deleted, provision a new cluster, update `QDRANT_URL`/`QDRANT_API_KEY`, and re-index active `canonical_version` chunks from Neon + R2.
 
-## 4. Incident Troubleshooting
+## 4. Incident Troubleshooting & Single-Instance Rate Limiter
+- **Single-Instance Rate Limiter Assumption:** `app/core/rate_limit.py` uses an in-memory sliding window (`_BUCKETS`). Deploy the FastAPI API as a **single Uvicorn worker (`--workers 1`)** for the portfolio MVP; if scaling horizontally to multiple API processes/containers, replace `_BUCKETS` with Redis/Upstash.
 - **Stuck Ingestion/Translation Job:** Check worker logs (`request_id`, `job_id`) and wait for lease expiration reclaim (~60s) or restart the worker container.
 - **Gemini 429 / Quota Exhausted:** Verify `GEMINI_COST_RATE_MICROUSD_PER_MILLION` and user/global caps; reading existing books and Book RAG remain operational when translation quota is reached.
 - **Uploads > 4.5 MB Failing:** Ensure frontend uploads route directly to the FastAPI origin (`api.<domain>`) or presigned R2 URL, not through Vercel's 4.5 MB default serverless proxy.

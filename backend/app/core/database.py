@@ -37,16 +37,22 @@ class Base(DeclarativeBase):
 
 
 # Database engine
-engine = create_engine(
-    DATABASE_URL,
-    pool_pre_ping=True,
-    pool_size=3,
-    max_overflow=2,
-    pool_timeout=30,
-    connect_args={
-        "connect_timeout": 10,
-    },
-)
+if DATABASE_URL.startswith("sqlite"):
+    engine = create_engine(
+        DATABASE_URL,
+        connect_args={"check_same_thread": False},
+    )
+else:
+    engine = create_engine(
+        DATABASE_URL,
+        pool_pre_ping=True,
+        pool_size=3,
+        max_overflow=2,
+        pool_timeout=30,
+        connect_args={
+            "connect_timeout": 10,
+        },
+    )
 
 
 # Database session factory
