@@ -10,16 +10,18 @@ from fastapi import (
     HTTPException,
     Depends,
     Query,
+    Response,
 )
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.models.book import Book
 from app.core.auth import owner_id, owned_book
-from app.services.storage import upload_file
-from app.services.retrieval import index_book
-from app.services.book_processing import commit_changes, mark_book_failed
+from app.services.storage import upload_file, delete_file
+from app.services.retrieval import index_book, delete_book_vectors
+from app.services.book_processing import commit_changes, mark_book_failed, delete_book_records
 
 
 logger = logging.getLogger(__name__)
@@ -267,3 +269,52 @@ def get_book_details(
 ):
     book = owned_book(db, book_id)
     return _book_out(book, owner_id(db))
+
+
+class BookUpdate(BaseModel):
+    title: str | None = Field(default=None, max_length=255)
+    author: str | None = Field(default=None, max_length=255)
+
+
+@router.patch("/books/{book_id}")
+def update_book_details(
+    book_id: str,
+    body: BookUpdate,
+    db: Session = Depends(get_db),
+):
+    book = owned_book(db, book_id)
+    fields = body.model_fields_set
+    if "title" in fields:
+        cleaned_title = (body.title or "").strip()
+        if not cleaned_title:
+            raise HTTPException(status_code=422, detail="Book title cannot be empty")
+        book.title = cleaned_title
+    if "author" in fields:
+        cleaned_author = (body.author or "").strip()
+        book.author = cleaned_author or None
+    commit_changes(db)
+    db.refresh(book)
+    return _book_out(book, owner_id(db))
+
+
+@router.delete("/books/{book_id}", status_code=204)
+def delete_book(
+    book_id: str,
+    db: Session = Depends(get_db),
+):
+    book = owned_book(db, book_id)
+    owner = owner_id(db)
+    storage_keys = delete_book_records(db, book)
+
+    for key in storage_keys:
+        try:
+            delete_file(key)
+        except Exception as exc:
+            logger.warning("Storage cleanup failed for book %s (%s): %s", book_id, key, type(exc).__name__)
+
+    try:
+        delete_book_vectors(book_id=book_id, owner_id=owner)
+    except Exception as exc:
+        logger.warning("Vector cleanup failed for book %s: %s", book_id, type(exc).__name__)
+
+    return Response(status_code=204)

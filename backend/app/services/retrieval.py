@@ -213,3 +213,15 @@ def search_book(
                 "source_locator": payload.get("source_locator"),
             })
     return sorted(results, key=lambda item: item["score"], reverse=True)[:limit]
+
+
+def delete_book_vectors(book_id: str, owner_id: str | None = None) -> None:
+    """Remove all indexed Qdrant points for a book across active and legacy collections."""
+    client = get_qdrant_client()
+    conditions = [models.FieldCondition(key="book_id", match=models.MatchValue(value=book_id))]
+    if owner_id is not None:
+        conditions.append(models.FieldCondition(key="owner_id", match=models.MatchValue(value=owner_id)))
+    selector = models.FilterSelector(filter=models.Filter(must=conditions))
+    for name in (COLLECTION, LEGACY_COLLECTION):
+        if client.collection_exists(name):
+            client.delete(collection_name=name, points_selector=selector, wait=True)

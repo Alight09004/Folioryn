@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
-import BrandMark from "@/components/BrandMark";
+import WorkspaceSidebar from "@/components/WorkspaceSidebar";
 import { api, ApiError } from "@/lib/api";
 import type { Book, IngestionJob, Profile } from "@/lib/types";
 
@@ -61,11 +61,6 @@ function coverTone(code: string | null): "sepia" | "blue" | "elevated" {
   return "elevated";
 }
 
-function emailInitials(email: string | undefined): string {
-  if (!email) return "FL";
-  return email.slice(0, 2).toUpperCase();
-}
-
 export default function LibraryWorkspace() {
   const router = useRouter();
   const [profile, setProfile] = useState<Profile | null>(null);
@@ -77,10 +72,17 @@ export default function LibraryWorkspace() {
   const [error, setError] = useState("");
   const [offset, setOffset] = useState(0);
 
-  const [collapsed, setCollapsed] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [langFilter, setLangFilter] = useState<string>("all");
   const [viewMode, setViewMode] = useState<"grid" | "list">("grid");
+  const [conversations, setConversations] = useState<{ id: string; title: string }[]>([]);
+  const [showUpload, setShowUpload] = useState(false);
+  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const [editingBook, setEditingBook] = useState<Book | null>(null);
+  const [editTitle, setEditTitle] = useState("");
+  const [editAuthor, setEditAuthor] = useState("");
+  const [deletingBook, setDeletingBook] = useState<Book | null>(null);
+  const [modalBusy, setModalBusy] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -103,6 +105,29 @@ export default function LibraryWorkspace() {
   }, [offset, router]);
 
   useEffect(() => { void refresh(); }, [refresh]);
+
+  useEffect(() => {
+    const activeBookId = books[0]?.id;
+    if (!activeBookId) { setConversations([]); return; }
+    api<{ id: string; title: string }[]>(`/chat/conversations?book_id=${activeBookId}`)
+      .then(rows => setConversations(rows.slice(0, 3)))
+      .catch(() => setConversations([]));
+  }, [books]);
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        focusSearch();
+      } else if (event.key === "Escape") {
+        setOpenMenuId(null);
+        setEditingBook(null);
+        setDeletingBook(null);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   useEffect(() => {
     if (!jobs.some(job => !["ready", "failed", "needs_review", "ocr_required", "incomplete", "canceled"].includes(job.status))) return;
@@ -147,10 +172,60 @@ export default function LibraryWorkspace() {
   }
 
   function focusUpload() {
-    const section = document.getElementById("upload");
-    section?.scrollIntoView({ behavior: "smooth" });
-    const input = document.getElementById("book-file") as HTMLInputElement | null;
+    setShowUpload(true);
+    setTimeout(() => {
+      const section = document.getElementById("upload");
+      section?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      const input = document.getElementById("book-file") as HTMLInputElement | null;
+      input?.focus();
+    }, 30);
+  }
+
+  function focusSearch() {
+    const input = document.getElementById("library-search") as HTMLInputElement | null;
+    input?.scrollIntoView({ behavior: "smooth", block: "center" });
     input?.focus();
+  }
+
+  function openEditModal(book: Book) {
+    setOpenMenuId(null);
+    setEditingBook(book);
+    setEditTitle(book.title || book.filename);
+    setEditAuthor(book.author || "");
+  }
+
+  async function saveBookDetails(event: FormEvent) {
+    event.preventDefault();
+    if (!editingBook) return;
+    setModalBusy(true);
+    setError("");
+    try {
+      const updated = await api<Book>(`/storage/books/${editingBook.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ title: editTitle.trim(), author: editAuthor.trim() }),
+      });
+      setBooks(current => current.map(item => (item.id === updated.id ? updated : item)));
+      setEditingBook(null);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Không thể cập nhật thông tin sách.");
+    } finally {
+      setModalBusy(false);
+    }
+  }
+
+  async function confirmDeleteBook() {
+    if (!deletingBook) return;
+    setModalBusy(true);
+    setError("");
+    try {
+      await api<void>(`/storage/books/${deletingBook.id}`, { method: "DELETE" });
+      setBooks(current => current.filter(item => item.id !== deletingBook.id));
+      setDeletingBook(null);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Không thể xóa sách.");
+    } finally {
+      setModalBusy(false);
+    }
   }
 
   const languageCodes = useMemo(() => {
@@ -173,77 +248,20 @@ export default function LibraryWorkspace() {
   }, [books, langFilter, searchQuery]);
 
   const recentBooks = books.slice(0, 2);
+  const activeBook = books[0] || null;
 
   return (
     <div className="lib-layout">
-      {/* Collapsible Left Sidebar */}
-      <aside id="app-sidebar" className={`lib-sidebar${collapsed ? " is-collapsed" : ""}`}>
-        <div className="lib-sidebar-top">
-          <div className="lib-sidebar-brand">
-            <BrandMark href="/library" />
-            <button
-              type="button"
-              onClick={() => setCollapsed(v => !v)}
-              aria-label={collapsed ? "Mở rộng thanh bên" : "Thu gọn thanh bên"}
-              className="lib-icon-btn"
-            >
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <rect x="3" y="3" width="18" height="18" rx="2" />
-                <line x1="9" y1="3" x2="9" y2="21" />
-              </svg>
-            </button>
-          </div>
-
-          <button type="button" onClick={focusUpload} className="button lib-upload-shortcut">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-              <polyline points="14 2 14 8 20 8" />
-              <line x1="12" y1="18" x2="12" y2="12" />
-              <polyline points="9 15 12 12 15 15" />
-            </svg>
-            <span className="lib-sidebar-label">Tải sách lên</span>
-          </button>
-
-          <nav aria-label="Điều hướng thư viện" className="lib-nav">
-            <Link href="/library" aria-current="page" className="lib-nav-item is-active">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
-                <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
-              </svg>
-              <span className="lib-sidebar-label">Thư viện của tôi</span>
-            </Link>
-
-            {books.length > 0 && (
-              <div className="lib-sidebar-section lib-sidebar-label">
-                <span className="lib-sidebar-heading">Mở gần đây</span>
-                {books.slice(0, 4).map(book => (
-                  <Link key={book.id} href={`/books/${book.id}`} className="lib-recent-link">
-                    <span className="lib-recent-title">{book.title || book.filename}</span>
-                    <span className="lib-recent-fmt">{(book.source_format || "TXT").toUpperCase()}</span>
-                  </Link>
-                ))}
-              </div>
-            )}
-          </nav>
-        </div>
-
-        <div className="lib-sidebar-foot">
-          <div className="lib-user">
-            <div className="lib-avatar" aria-hidden="true">{emailInitials(profile?.email)}</div>
-            <div className="lib-user-meta lib-sidebar-label">
-              <p className="lib-user-email">{profile?.email || "Đang tải…"}</p>
-              <p className="lib-user-sub">Thư viện riêng tư</p>
-            </div>
-          </div>
-          <button type="button" onClick={logout} title="Đăng xuất" aria-label="Đăng xuất" className="lib-icon-btn lib-sidebar-label">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
-              <polyline points="16 17 21 12 16 7" />
-              <line x1="21" y1="12" x2="9" y2="12" />
-            </svg>
-          </button>
-        </div>
-      </aside>
+      <WorkspaceSidebar
+        activeSection="library"
+        profile={profile}
+        books={books}
+        conversations={conversations}
+        onNewChat={() => router.push(activeBook ? `/books/${activeBook.id}?tab=chat` : "/library#upload")}
+        onUpload={focusUpload}
+        onSearchWorkspace={focusSearch}
+        onLogout={() => void logout()}
+      />
 
       {/* Main Workspace */}
       <main className="lib-main">
@@ -269,6 +287,42 @@ export default function LibraryWorkspace() {
 
         <div className="lib-content">
           {error && <p role="alert" className="status error">{error}</p>}
+
+          {(showUpload || (books.length === 0 && offset === 0 && !loading)) && (
+            <section id="upload" className="lib-upload-drawer" aria-label="Tải sách lên">
+              <div className="lib-upload-panel-head">
+                <div>
+                  <p className="eyebrow">Thêm vào kệ sách</p>
+                  <h2>Tải sách lên</h2>
+                </div>
+                {books.length > 0 && (
+                  <button type="button" className="button quiet compact" onClick={() => setShowUpload(false)}>
+                    Đóng
+                  </button>
+                )}
+              </div>
+              <form className="upload-area" onSubmit={upload}>
+                <label htmlFor="book-file" className="lib-upload-label">
+                  Chọn tệp TXT, EPUB, PDF hoặc DOCX
+                </label>
+                <div className="actions" style={{ marginTop: 14 }}>
+                  <input
+                    id="book-file"
+                    type="file"
+                    accept={formats}
+                    required
+                    onChange={event => setFile(event.target.files?.[0] || null)}
+                  />
+                  <button className="button" type="submit" disabled={!file || busy}>
+                    {busy ? "Đang tải lên…" : "Tải lên riêng tư"}
+                  </button>
+                </div>
+                <p className="small muted" style={{ marginTop: 14, marginBottom: 0 }}>
+                  Tối đa 25 MB. Trang scan sẽ được nhận dạng chữ cục bộ khi có thể và có thể cần kiểm tra lại. Quá trình xử lý tiếp tục trong ingestion worker.
+                </p>
+              </form>
+            </section>
+          )}
 
           {loading ? (
             <p role="status" className="muted">Đang mở thư viện của bạn…</p>
@@ -330,6 +384,7 @@ export default function LibraryWorkspace() {
                       <line x1="21" y1="21" x2="16.65" y2="16.65" />
                     </svg>
                     <input
+                      id="library-search"
                       type="search"
                       value={searchQuery}
                       onChange={e => setSearchQuery(e.target.value)}
@@ -404,33 +459,102 @@ export default function LibraryWorkspace() {
                     const effectiveStatus = book.status === "ready" ? "ready" : (book.extraction_status || book.status);
                     const tone = statusTone(effectiveStatus);
                     const cover = coverTone(book.source_language);
+                    const isReady = book.status === "ready";
+                    const readinessPct = isReady ? 100 : effectiveStatus === "failed" ? 0 : 45;
+                    const menuOpen = openMenuId === book.id;
                     return (
-                      <Link key={book.id} href={`/books/${book.id}`} className="lib-card">
+                      <article key={book.id} className="lib-card">
                         <div className="lib-card-top">
-                          <div className={`lib-cover-md lib-cover-${cover}`} aria-hidden="true">
+                          <Link href={`/books/${book.id}`} className={`lib-cover-md lib-cover-${cover}`} aria-hidden="true">
                             <span>{(book.source_language || "TXT").toUpperCase()}</span>
                             <div>
                               <strong>{book.title || book.filename}</strong>
                               <small>{(book.source_format || "TXT").toUpperCase()}</small>
                             </div>
-                          </div>
+                          </Link>
                           <div className="lib-card-meta">
-                            <span className="lib-lang-tag">{sourceName(book.source_language)}</span>
-                            <h3>{book.title || book.filename}</h3>
-                            <p className="small muted">{book.filename}</p>
+                            <div className="lib-card-actions-head">
+                              <span className="lib-lang-tag">{sourceName(book.source_language)}</span>
+                              <button
+                                type="button"
+                                onClick={() => setOpenMenuId(menuOpen ? null : book.id)}
+                                aria-label={`Thao tác cho ${book.title || book.filename}`}
+                                aria-expanded={menuOpen}
+                                className="lib-icon-btn"
+                              >
+                                <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                                  <circle cx="5" cy="12" r="2" />
+                                  <circle cx="12" cy="12" r="2" />
+                                  <circle cx="19" cy="12" r="2" />
+                                </svg>
+                              </button>
+                            </div>
+                            <Link href={`/books/${book.id}`} className="lib-card-title-link">
+                              <h3>{book.title || book.filename}</h3>
+                            </Link>
+                            <p className="small muted">{book.author || book.filename}</p>
                             <span className={`lib-status-pill is-${tone}`}>
                               {progressName(effectiveStatus)}
                               {book.chapter_count > 0 ? ` · ${book.chapter_count} chương` : ""}
                             </span>
                           </div>
                         </div>
-                        <div className="lib-card-foot">
-                          <span className="small muted">
-                            {book.character_count > 0 ? `${book.character_count.toLocaleString("vi-VN")} ký tự` : "Đang chuẩn bị dữ liệu"}
-                          </span>
-                          <span className="lib-open-text">Mở sách →</span>
+
+                        <div className="lib-card-progress-wrap">
+                          {isReady ? (
+                            <>
+                              <div className="lib-card-progress-row">
+                                <span className="muted">Trạng thái xử lý</span>
+                                <span className="lib-text-success">Sẵn sàng 100%</span>
+                              </div>
+                              <div className="lib-progress-track">
+                                <div className="lib-progress-fill is-success" style={{ width: "100%" }} />
+                              </div>
+                              <div className="lib-card-progress-row">
+                                <span className="muted">Dung lượng văn bản</span>
+                                <span>
+                                  {book.character_count > 0
+                                    ? `${book.character_count.toLocaleString("vi-VN")} ký tự`
+                                    : "Đang chuẩn bị"}
+                                </span>
+                              </div>
+                            </>
+                          ) : effectiveStatus === "failed" || effectiveStatus === "canceled" ? (
+                            <p className="small muted" style={{ margin: 0 }}>
+                              Xử lý chưa hoàn tất. Mở sách để kiểm tra chi tiết hoặc thử lại.
+                            </p>
+                          ) : (
+                            <p className="small muted" style={{ margin: 0 }}>
+                              Đang chuẩn bị cấu trúc chương và trích dẫn. Sẽ sẵn sàng trong giây lát.
+                            </p>
+                          )}
                         </div>
-                      </Link>
+
+                        {menuOpen && (
+                          <div className="lib-card-menu" role="menu">
+                            <Link href={`/books/${book.id}?tab=read`} className="lib-card-menu-item" onClick={() => setOpenMenuId(null)}>
+                              Mở trong Reader
+                            </Link>
+                            <Link href={`/books/${book.id}?tab=translation`} className="lib-card-menu-item" onClick={() => setOpenMenuId(null)}>
+                              Dịch sang Tiếng Việt
+                            </Link>
+                            <Link href={`/books/${book.id}?tab=chat`} className="lib-card-menu-item" onClick={() => setOpenMenuId(null)}>
+                              Hỏi AI về sách
+                            </Link>
+                            <div className="lib-card-menu-divider" role="separator" />
+                            <button type="button" className="lib-card-menu-item" onClick={() => openEditModal(book)}>
+                              Sửa thông tin sách
+                            </button>
+                            <button
+                              type="button"
+                              className="lib-card-menu-item is-danger"
+                              onClick={() => { setOpenMenuId(null); setDeletingBook(book); }}
+                            >
+                              Xóa sách
+                            </button>
+                          </div>
+                        )}
+                      </article>
                     );
                   })}
                 </section>
@@ -464,47 +588,19 @@ export default function LibraryWorkspace() {
                 </section>
               )}
 
-              <div className="actions">
-                <button className="button quiet" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - 20))}>
-                  Trang trước
-                </button>
-                <span className="small muted">Trang {Math.floor(offset / 20) + 1}</span>
-                <button className="button quiet" disabled={books.length < 20} onClick={() => setOffset(offset + 20)}>
-                  Trang sau
-                </button>
-              </div>
+              {(offset > 0 || books.length >= 20) && (
+                <div className="actions">
+                  <button className="button quiet" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - 20))}>
+                    Trang trước
+                  </button>
+                  <span className="small muted">Trang {Math.floor(offset / 20) + 1}</span>
+                  <button className="button quiet" disabled={books.length < 20} onClick={() => setOffset(offset + 20)}>
+                    Trang sau
+                  </button>
+                </div>
+              )}
             </>
           )}
-
-          {/* Upload Section */}
-          <section id="upload" className="lib-upload-section">
-            <div className="section-head">
-              <div>
-                <p className="eyebrow">Thêm vào kệ sách</p>
-                <h2>Tải sách lên</h2>
-              </div>
-            </div>
-            <form className="upload-area" onSubmit={upload}>
-              <label htmlFor="book-file" className="lib-upload-label">
-                Chọn tệp TXT, EPUB, PDF hoặc DOCX
-              </label>
-              <div className="actions" style={{ marginTop: 14 }}>
-                <input
-                  id="book-file"
-                  type="file"
-                  accept={formats}
-                  required
-                  onChange={event => setFile(event.target.files?.[0] || null)}
-                />
-                <button className="button" type="submit" disabled={!file || busy}>
-                  {busy ? "Đang tải lên…" : "Tải lên riêng tư"}
-                </button>
-              </div>
-              <p className="small muted" style={{ marginTop: 14, marginBottom: 0 }}>
-                Tối đa 25 MB. Trang scan sẽ được nhận dạng chữ cục bộ khi có thể và có thể cần kiểm tra lại. Quá trình xử lý tiếp tục trong ingestion worker.
-              </p>
-            </form>
-          </section>
 
           {jobs.length > 0 && (
             <section className="lib-block" aria-label="Tiến trình tải lên gần đây">
@@ -533,6 +629,83 @@ export default function LibraryWorkspace() {
           )}
         </div>
       </main>
+
+      {/* Edit Book Info Modal */}
+      {editingBook && (
+        <div className="lib-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="edit-book-title">
+          <div className="lib-modal">
+            <div className="lib-modal-head">
+              <h2 id="edit-book-title">Sửa thông tin sách</h2>
+              <button type="button" className="lib-icon-btn" aria-label="Đóng" onClick={() => setEditingBook(null)}>
+                ✕
+              </button>
+            </div>
+            <form onSubmit={saveBookDetails}>
+              <div className="field">
+                <label htmlFor="edit-title-input">Tên sách</label>
+                <input
+                  id="edit-title-input"
+                  type="text"
+                  required
+                  maxLength={255}
+                  value={editTitle}
+                  onChange={e => setEditTitle(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="edit-author-input">Tác giả</label>
+                <input
+                  id="edit-author-input"
+                  type="text"
+                  maxLength={255}
+                  placeholder="Ví dụ: Maurice Maeterlinck"
+                  value={editAuthor}
+                  onChange={e => setEditAuthor(e.target.value)}
+                />
+              </div>
+              <div className="lib-modal-meta">
+                <span>Tệp gốc: {editingBook.filename}</span>
+                <span>
+                  {sourceName(editingBook.source_language)} · {(editingBook.source_format || "TXT").toUpperCase()} · {editingBook.chapter_count} chương
+                </span>
+              </div>
+              <div className="lib-modal-actions">
+                <button type="button" className="button quiet" disabled={modalBusy} onClick={() => setEditingBook(null)}>
+                  Hủy
+                </button>
+                <button type="submit" className="button" disabled={modalBusy || !editTitle.trim()}>
+                  {modalBusy ? "Đang lưu…" : "Lưu thay đổi"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Book Confirmation Modal */}
+      {deletingBook && (
+        <div className="lib-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="delete-book-title">
+          <div className="lib-modal">
+            <div className="lib-modal-head">
+              <h2 id="delete-book-title">Xóa sách khỏi thư viện?</h2>
+              <button type="button" className="lib-icon-btn" aria-label="Đóng" onClick={() => setDeletingBook(null)}>
+                ✕
+              </button>
+            </div>
+            <p className="muted" style={{ marginBottom: 18 }}>
+              Cuốn <strong>{deletingBook.title || deletingBook.filename}</strong> cùng toàn bộ bản dịch, dữ liệu chỉ mục và lịch sử hỏi đáp liên quan sẽ bị xóa vĩnh viễn.
+            </p>
+            <div className="lib-modal-actions">
+              <button type="button" className="button quiet" disabled={modalBusy} onClick={() => setDeletingBook(null)}>
+                Hủy
+              </button>
+              <button type="button" className="button danger" disabled={modalBusy} onClick={() => void confirmDeleteBook()}>
+                {modalBusy ? "Đang xóa…" : "Xóa sách"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

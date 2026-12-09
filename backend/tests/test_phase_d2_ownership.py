@@ -262,3 +262,138 @@ def test_register_password_policy(workspace):
         assert resp.status_code == 422, f"Expected 422 for {weak}, got {resp.status_code}"
     ok = alice.post("/auth/register", json={"email": "policy@example.test", "password": "Valid!99"}, headers=MUTATION)
     assert ok.status_code == 201, ok.text
+
+
+def test_update_and_delete_book_ownership_and_cleanup(workspace, monkeypatch):
+    from app.models.identity import Conversation
+    from app.routers import storage as storage_router
+
+    alice, bob, factory, _ = workspace
+    book_id = alice.post("/storage/upload", files={"file": ("story.txt", b"Chapter 1\nHello.")},
+                         headers=MUTATION).json()["book"]["id"]
+
+    # Bob cannot update or delete Alice's book
+    assert bob.patch(f"/storage/books/{book_id}", json={"title": "Stolen"}, headers=MUTATION).status_code == 404
+    assert bob.delete(f"/storage/books/{book_id}", headers=MUTATION).status_code == 404
+
+    # Empty title rejected; valid title + author persisted
+    assert alice.patch(f"/storage/books/{book_id}", json={"title": "   "}, headers=MUTATION).status_code == 422
+    patched = alice.patch(
+        f"/storage/books/{book_id}",
+        json={"title": "Edited Title", "author": "Maurice Maeterlinck"},
+        headers=MUTATION,
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["title"] == "Edited Title"
+    assert patched.json()["author"] == "Maurice Maeterlinck"
+
+    # Attach child records (chapter, source unit, conversation) to verify cascade delete
+    chapter_id, unit_id, conv_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+    with factory() as db:
+        db.add(Chapter(id=chapter_id, book_id=book_id, ordinal=1, title="Ch 1",
+                       source_start=0, source_end=10, source_hash="y" * 64))
+        db.add(SourceUnit(id=unit_id, chapter_id=chapter_id, ordinal=1,
+                          source_start=0, source_end=10, source_hash="y" * 64))
+        db.add(Conversation(id=conv_id, book_id=book_id, title="Q"))
+        db.commit()
+
+    deleted_keys, deleted_vectors = [], []
+    monkeypatch.setattr(storage_router, "delete_file", lambda key: deleted_keys.append(key))
+    monkeypatch.setattr(storage_router, "delete_book_vectors", lambda book_id, owner_id=None: deleted_vectors.append((book_id, owner_id)))
+
+    deleted = alice.delete(f"/storage/books/{book_id}", headers=MUTATION)
+    assert deleted.status_code == 204, deleted.text
+    assert alice.get(f"/storage/books/{book_id}").status_code == 404
+    assert len(deleted_keys) == 1
+    assert deleted_vectors and deleted_vectors[0][0] == book_id
+    with factory() as db:
+        assert db.get(Book, book_id) is None
+        assert db.get(Chapter, chapter_id) is None
+        assert db.get(SourceUnit, unit_id) is None
+        assert db.get(Conversation, conv_id) is None
+
+
+def test_reader_highlights_crud_and_ownership(workspace):
+    alice, bob, factory, _ = workspace
+    book_id = alice.post("/storage/upload", files={"file": ("read.txt", b"Chapter 1\nLyra waited.")},
+                         headers=MUTATION).json()["book"]["id"]
+    chapter_id, unit_id = str(uuid.uuid4()), str(uuid.uuid4())
+    with factory() as db:
+        db.add(Chapter(id=chapter_id, book_id=book_id, ordinal=1, title="Ch 1",
+                       source_start=0, source_end=12, source_hash="z" * 64))
+        db.add(SourceUnit(id=unit_id, chapter_id=chapter_id, ordinal=1,
+                          source_start=0, source_end=12, source_hash="z" * 64))
+        db.commit()
+
+    # Bob cannot read or mutate Alice's highlights
+    assert bob.get(f"/translation/books/{book_id}/highlights").status_code == 404
+    assert bob.post(
+        f"/translation/books/{book_id}/chapters/{chapter_id}/units/{unit_id}/highlight",
+        json={"color": "blue"},
+        headers=MUTATION,
+    ).status_code == 404
+
+    # Alice creates, lists, updates, and deletes her highlight
+    created = alice.post(
+        f"/translation/books/{book_id}/chapters/{chapter_id}/units/{unit_id}/highlight",
+        json={"color": "blue", "note": "Key passage"},
+        headers=MUTATION,
+    )
+    assert created.status_code == 201, created.text
+    assert created.json()["unit_id"] == unit_id
+
+    listed = alice.get(f"/translation/books/{book_id}/highlights?chapter_id={chapter_id}")
+    assert listed.status_code == 200
+    assert len(listed.json()) == 1 and listed.json()[0]["note"] == "Key passage"
+
+    deleted = alice.delete(f"/translation/books/{book_id}/units/{unit_id}/highlight", headers=MUTATION)
+    assert deleted.status_code == 204
+    assert alice.get(f"/translation/books/{book_id}/highlights?chapter_id={chapter_id}").json() == []
+
+
+def test_user_settings_export_and_account_deletion(workspace, monkeypatch):
+    from app.routers import auth as auth_router
+
+    alice, bob, factory, _ = workspace
+    book_id = alice.post("/storage/upload", files={"file": ("mine.txt", b"Chapter 1\nHi.")},
+                         headers=MUTATION).json()["book"]["id"]
+
+    # Invalid preference rejected; valid profile update persisted
+    assert alice.patch(
+        "/auth/me",
+        json={"preferences": {"reader_theme": "neon"}},
+        headers=MUTATION,
+    ).status_code == 422
+    updated = alice.patch(
+        "/auth/me",
+        json={
+            "display_name": "Minh Hoàng",
+            "preferences": {"reader_theme": "sepia", "reader_font_size": "lg", "always_cite_sources": False},
+        },
+        headers=MUTATION,
+    )
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["display_name"] == "Minh Hoàng"
+    assert updated.json()["preferences"]["reader_theme"] == "sepia"
+    assert updated.json()["preferences"]["always_cite_sources"] is False
+
+    # Export returns only Alice's data
+    exported = alice.get("/auth/export")
+    assert exported.status_code == 200
+    assert len(exported.json()["books"]) == 1
+    assert exported.json()["books"][0]["id"] == book_id
+    assert bob.get("/auth/export").json()["books"] == []
+
+    # Account deletion requires password and cascades cleanly
+    deleted_keys, deleted_vectors = [], []
+    monkeypatch.setattr(auth_router, "delete_file", lambda key: deleted_keys.append(key))
+    monkeypatch.setattr(auth_router, "delete_book_vectors", lambda book_id, owner_id=None: deleted_vectors.append(book_id))
+
+    assert alice.request("DELETE", "/auth/me", json={"password": "wrong-password"}, headers=MUTATION).status_code == 401
+    ok = alice.request("DELETE", "/auth/me", json={"password": "A long test password! 123"}, headers=MUTATION)
+    assert ok.status_code == 204, ok.text
+    assert alice.get("/auth/me").status_code == 401
+    assert len(deleted_keys) == 1
+    assert deleted_vectors == [book_id]
+    with factory() as db:
+        assert db.get(Book, book_id) is None

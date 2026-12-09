@@ -449,3 +449,125 @@ def correct_translation(book_id: str, chapter_id: str, unit_id: str, body: Trans
     _commit(db)
     return {"id": revision.id, "unit_id": unit_id, "revision": revision.revision,
             "translated_text": revision.translated_text, "provider": "human"}
+
+
+class HighlightIn(BaseModel):
+    color: str = Field(default="blue", max_length=24)
+    note: str | None = Field(default=None, max_length=2000)
+
+
+class HighlightOut(BaseModel):
+    id: str
+    book_id: str
+    chapter_id: str
+    unit_id: str
+    color: str
+    note: str | None
+    created_at: datetime
+
+
+@router.get("/highlights", response_model=list[HighlightOut])
+def list_highlights(
+    book_id: str,
+    chapter_id: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    from app.core.auth import owner_id
+    from app.models.identity import ReaderHighlight
+
+    require_book(db, book_id)
+    owner = owner_id(db)
+    query = select(ReaderHighlight).where(
+        ReaderHighlight.book_id == book_id,
+        ReaderHighlight.owner_id == owner,
+    )
+    if chapter_id:
+        query = query.where(ReaderHighlight.chapter_id == chapter_id)
+    rows = db.scalars(query.order_by(ReaderHighlight.created_at)).all()
+    return [
+        {
+            "id": row.id,
+            "book_id": row.book_id,
+            "chapter_id": row.chapter_id,
+            "unit_id": row.unit_id,
+            "color": row.color,
+            "note": row.note,
+            "created_at": row.created_at,
+        }
+        for row in rows
+    ]
+
+
+@router.post("/chapters/{chapter_id}/units/{unit_id}/highlight", status_code=201, response_model=HighlightOut)
+def upsert_highlight(
+    book_id: str,
+    chapter_id: str,
+    unit_id: str,
+    body: HighlightIn,
+    db: Session = Depends(get_db),
+):
+    from app.core.auth import owner_id
+    from app.models.identity import ReaderHighlight
+
+    book = require_book(db, book_id)
+    chapter = _active_chapter(db, book, chapter_id)
+    unit = db.get(SourceUnit, unit_id)
+    if chapter is None or chapter.book_id != book_id or unit is None or unit.chapter_id != chapter_id:
+        raise HTTPException(404, "Reader unit not found")
+    owner = owner_id(db)
+    color = body.color.strip().lower() or "blue"
+    if color not in {"blue", "green", "amber"}:
+        raise HTTPException(422, "Unsupported highlight color")
+    existing = db.scalar(
+        select(ReaderHighlight).where(
+            ReaderHighlight.owner_id == owner,
+            ReaderHighlight.unit_id == unit_id,
+        )
+    )
+    if existing:
+        existing.color = color
+        existing.note = body.note.strip() if body.note else None
+        _commit(db)
+        row = existing
+    else:
+        row = ReaderHighlight(
+            book_id=book_id,
+            chapter_id=chapter_id,
+            unit_id=unit_id,
+            owner_id=owner,
+            color=color,
+            note=body.note.strip() if body.note else None,
+        )
+        db.add(row)
+        _commit(db)
+    return {
+        "id": row.id,
+        "book_id": row.book_id,
+        "chapter_id": row.chapter_id,
+        "unit_id": row.unit_id,
+        "color": row.color,
+        "note": row.note,
+        "created_at": row.created_at,
+    }
+
+
+@router.delete("/units/{unit_id}/highlight", status_code=204)
+def delete_highlight(
+    book_id: str,
+    unit_id: str,
+    db: Session = Depends(get_db),
+):
+    from sqlalchemy import delete
+    from app.core.auth import owner_id
+    from app.models.identity import ReaderHighlight
+
+    require_book(db, book_id)
+    owner = owner_id(db)
+    db.execute(
+        delete(ReaderHighlight).where(
+            ReaderHighlight.book_id == book_id,
+            ReaderHighlight.owner_id == owner,
+            ReaderHighlight.unit_id == unit_id,
+        )
+    )
+    _commit(db)
