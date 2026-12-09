@@ -1,6 +1,21 @@
-export type Profile = { id: string; email: string; library_count: number };
+export type UserPreferences = {
+  reader_theme?: "light" | "sepia" | "dark";
+  reader_font_size?: "sm" | "md" | "lg";
+  reader_layout?: "parallel" | "vietnamese" | "original";
+  target_language?: "Vietnamese" | "English";
+  translation_tone?: "natural" | "academic" | "literal";
+  always_cite_sources?: boolean;
+  consistent_glossary?: boolean;
+};
+export type Profile = {
+  id: string;
+  email: string;
+  display_name?: string | null;
+  library_count: number;
+  preferences?: UserPreferences;
+};
 export type Book = {
-  id: string; title: string | null; filename: string; status: string;
+  id: string; title: string | null; author?: string | null; filename: string; status: string;
   source_format: string | null; extraction_status: string | null;
   source_language: string | null;
   canonical_version?: string | null;
@@ -25,6 +40,10 @@ export type ReaderPage = {
   chapter_id: string; chapter_title: string; total_units: number;
   offset: number; limit: number; units: ReaderUnit[];
 };
+export type ReaderHighlight = {
+  id: string; book_id: string; chapter_id: string; unit_id: string;
+  color: string; note: string | null; created_at: string;
+};
 export type TranslationJob = {
   id: string; book_id: string; target_language: string; status: string;
   provider: string; model: string;
@@ -41,10 +60,12 @@ export type TranslationJob = {
 export type Glossary = {
   id: string; source_term: string; translation: string; target_language: string;
   approval: string; locked: boolean; version: number; provenance: string;
+  known_from_chapter?: number | null;
 };
 export type Character = {
   id: string; character_name: string; fact_kind: string; fact_key: string;
   fact_value: string; approval: string; version: number; provenance: string;
+  known_from_chapter?: number | null;
 };
 export type Proposal = {
   id: string; kind: string; status: string; payload: Record<string, unknown>;

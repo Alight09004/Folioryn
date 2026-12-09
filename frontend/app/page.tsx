@@ -1,5 +1,6 @@
 import Link from "next/link";
 import BrandMark from "@/components/BrandMark";
+import LakesideCanvas from "@/components/LakesideCanvas";
 import OpenWorkspaceButton from "@/components/OpenWorkspaceButton";
 
 const PREVIEW_COVER_URL =
@@ -8,30 +9,32 @@ const PREVIEW_COVER_URL =
 export default function Landing() {
   return (
     <div className="landing-page">
-      <header className="topbar-wrap">
-        <div className="landing-shell topbar-inner">
-          <BrandMark href="/" />
+      <div className="hero-stage">
+        <LakesideCanvas variant="hero" />
 
-          <nav className="topnav" aria-label="Điều hướng chính">
-            <a href="#workflow">Quy trình đọc</a>
-            <a href="#capabilities">Tính năng cốt lõi</a>
-            <a href="#formats">Định dạng hỗ trợ</a>
-          </nav>
+        <div className="landing-header-shell">
+          <header className="landing-header-float">
+            <BrandMark href="/" />
 
-          <div className="header-actions">
-            <Link className="button secondary compact" href="/login">
-              Đăng nhập
-            </Link>
-            <Link className="button compact" href="/login?mode=register">
-              Tạo tài khoản
-            </Link>
-          </div>
+            <nav className="topnav" aria-label="Điều hướng chính">
+              <a href="#workflow">Quy trình đọc</a>
+              <a href="#capabilities">Tính năng cốt lõi</a>
+              <a href="#formats">Định dạng hỗ trợ</a>
+            </nav>
+
+            <div className="header-actions">
+              <Link className="button secondary compact" href="/login">
+                Đăng nhập
+              </Link>
+              <Link className="button compact" href="/login?mode=register">
+                Tạo tài khoản
+              </Link>
+            </div>
+          </header>
         </div>
-      </header>
 
-      <main className="landing-main">
         <section className="landing-shell landing-hero">
-          <div className="hero-copy">
+          <div className="hero-copy hero-glass">
             <span className="hero-badge">Không gian đọc &amp; tri thức cho độc giả Việt</span>
             <h1 className="hero-title">
               Đọc hiểu sách ngoại văn bằng Tiếng Việt, nhất quán từ chương đầu đến trang cuối.
@@ -56,7 +59,7 @@ export default function Landing() {
             <p className="hero-meta">Hỗ trợ PDF, EPUB, TXT, DOCX · Tự động nhận diện ngôn ngữ</p>
           </div>
 
-          <div className="preview-card" aria-label="Xem trước giao diện đọc song ngữ">
+          <div className="preview-card preview-glass" aria-label="Xem trước giao diện đọc song ngữ">
             <div className="preview-head">
               <div className="preview-book">
                 <img
@@ -96,6 +99,9 @@ export default function Landing() {
             </div>
           </div>
         </section>
+      </div>
+
+      <main className="landing-main">
 
         <section id="workflow" className="workflow-section">
           <div className="landing-shell">
