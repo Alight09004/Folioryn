@@ -209,3 +209,16 @@ def test_manual_source_language_override_endpoint_unlocks_translation():
         reset_rate_limits()
         app.dependency_overrides.clear()
         engine.dispose()
+
+
+def test_real_little_red_riding_hood_pinyin_pdf_if_present():
+    pdf_path = Path(__file__).resolve().parents[1] / "data" / "dev-smoke" / "little-red-riding-hood-e5b08fe7baa2e5b8bd_script_part-21.pdf"
+    if not pdf_path.exists():
+        pytest.skip("Dev-smoke Chinese+Pinyin PDF fixture not present")
+    from app.services.parsers.pdf import extract as pdf_extract
+
+    res = pdf_extract(pdf_path)
+    full = "\n".join(b.text for b in res.blocks)
+    detected = detect_source_language(full)
+    assert detected.code == "zh-cn"
+    assert "狼就自己开门进去了" in full

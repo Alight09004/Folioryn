@@ -61,7 +61,10 @@ def _translation_progress_map(db: Session, book_ids: list[str]) -> dict[str, tup
             pct = min(100, max(0, round(done * 100 / total)))
         else:
             pct = 100 if job.status == "completed" else 0
-        out[job.book_id] = (pct, job.status)
+        effective_status = job.status
+        if total > 0 and done >= total and job.status == "failed":
+            effective_status = "completed"
+        out[job.book_id] = (pct, effective_status)
     return out
 
 

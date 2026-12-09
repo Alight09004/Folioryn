@@ -13,10 +13,17 @@ from .base import Extraction, ExtractionError, ParsedBlock
 
 _HYPHEN_END_RE = re.compile(r"([A-Za-zÀ-ỹ]{2,})-$")
 _LOWER_WORD_START_RE = re.compile(r"^[a-zà-ỹ]{2,}")
+_CJK_SPACE_RE = re.compile(r"([\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\u3000-\u303f\uff00-\uffef])\s+([\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\u3000-\u303f\uff00-\uffef])")
+
+
+def _is_cjk_dominant(text: str) -> bool:
+    cjk = sum(1 for ch in text if 0x4E00 <= ord(ch) <= 0x9FFF or 0x3040 <= ord(ch) <= 0x30FF or 0xAC00 <= ord(ch) <= 0xD7AF)
+    latin = sum(1 for ch in text if ("A" <= ch <= "Z") or ("a" <= ch <= "z") or (0x00C0 <= ord(ch) <= 0x024F))
+    return cjk >= 2 and cjk >= latin
 
 
 def _join_line_words(line_words: list[tuple[str, float, float]]) -> str:
-    """Join words in a visual line, reconstructing letter-spaced headings when gaps distinguish words."""
+    """Join words in a visual line, reconstructing letter-spaced headings and collapsing intra-CJK gaps."""
     if not line_words:
         return ""
     texts = [w[0] for w in line_words]
@@ -31,23 +38,34 @@ def _join_line_words(line_words: list[tuple[str, float, float]]) -> str:
                 if gap > threshold:
                     out.append(" ")
                 out.append(texts[i])
-            return "".join(out)
-    return " ".join(texts)
+            joined = "".join(out)
+            return _CJK_SPACE_RE.sub(r"\1\2", _CJK_SPACE_RE.sub(r"\1\2", joined))
+    joined = " ".join(texts)
+    if _is_cjk_dominant(joined):
+        joined = _CJK_SPACE_RE.sub(r"\1\2", _CJK_SPACE_RE.sub(r"\1\2", joined))
+    return joined
 
 
 def _join_paragraph_lines(lines: list[str]) -> str:
-    """Join wrapped visual lines into a paragraph, de-hyphenating broken line-end words."""
+    """Join wrapped visual lines into a paragraph, preserving line breaks between Pinyin and CJK lines."""
     if not lines:
         return ""
     merged = lines[0].strip()
+    prev_cjk = _is_cjk_dominant(merged)
     for raw_line in lines[1:]:
         nxt = raw_line.strip()
         if not nxt:
             continue
-        if _HYPHEN_END_RE.search(merged) and _LOWER_WORD_START_RE.match(nxt):
+        nxt_cjk = _is_cjk_dominant(nxt)
+        if prev_cjk != nxt_cjk:
+            merged = f"{merged}\n{nxt}"
+        elif _HYPHEN_END_RE.search(merged) and _LOWER_WORD_START_RE.match(nxt):
             merged = merged[:-1] + nxt
+        elif prev_cjk and nxt_cjk:
+            merged = f"{merged}{nxt}"
         else:
             merged = f"{merged} {nxt}"
+        prev_cjk = nxt_cjk
     return merged.strip()
 
 

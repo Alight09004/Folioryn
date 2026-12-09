@@ -112,7 +112,7 @@ export default function TranslationWorkspace({
       setEditingLang(false);
       return;
     }
-    await act(() => api(`/storage/books/${book.id}`, { method: "PATCH", ...json({ source_language: nextCode }) }));
+    await act(() => api(`/storage/books/${book.id}`, { ...json({ source_language: nextCode }), method: "PATCH" }));
     setEditingLang(false);
   }
 

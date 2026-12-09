@@ -524,8 +524,8 @@ export default function LibraryWorkspace() {
                               </div>
                               <div className="lib-card-progress-row">
                                 <span className="muted">Tiến trình dịch</span>
-                                <span className={book.translation_status === "completed" ? "lib-text-success" : ""}>
-                                  {book.translation_status === "completed"
+                                <span className={book.translation_status === "completed" || (book.translation_status === "failed" && (book.translation_progress ?? 0) >= 100) ? "lib-text-success" : ""}>
+                                  {book.translation_status === "completed" || (book.translation_status === "failed" && (book.translation_progress ?? 0) >= 100)
                                     ? "Đã dịch 100%"
                                     : book.translation_status === "running"
                                     ? `Đang dịch ${book.translation_progress ?? 0}%`
@@ -540,7 +540,7 @@ export default function LibraryWorkspace() {
                               </div>
                               <div className="lib-progress-track">
                                 <div
-                                  className={`lib-progress-fill ${book.translation_status === "completed" ? "is-success" : "is-active"}`}
+                                  className={`lib-progress-fill ${book.translation_status === "completed" || (book.translation_status === "failed" && (book.translation_progress ?? 0) >= 100) ? "is-success" : "is-active"}`}
                                   style={{ width: `${book.translation_progress ?? 0}%` }}
                                 />
                               </div>
