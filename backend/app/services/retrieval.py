@@ -31,8 +31,20 @@ _owned_client: QdrantClient | None = None
 _qdrant_guard = threading.RLock()
 
 
+def _remote_qdrant_url() -> str | None:
+    url = (os.getenv("QDRANT_URL") or "").strip()
+    return url or None
+
+
 def get_qdrant_client() -> QdrantClient:
     global _qdrant_client, _owned_client
+    remote_url = _remote_qdrant_url()
+    if remote_url:
+        if _qdrant_client is None:
+            api_key = (os.getenv("QDRANT_API_KEY") or "").strip() or None
+            _qdrant_client = QdrantClient(url=remote_url, api_key=api_key, timeout=30)
+            _owned_client = _qdrant_client
+        return _qdrant_client
     if _qdrant_client is None:
         for attempt in range(30):
             try:
@@ -51,12 +63,27 @@ def get_qdrant_client() -> QdrantClient:
 def release_qdrant_client() -> None:
     """Release the embedded-store lock after each API or worker operation."""
     global _qdrant_client, _owned_client
+    if _remote_qdrant_url():
+        return
     if _qdrant_client is not None and _qdrant_client is _owned_client:
         try:
             _qdrant_client.close()
         finally:
             _qdrant_client = None
             _owned_client = None
+
+
+def check_qdrant_ready() -> bool:
+    """Verify Qdrant reachability without modifying collections."""
+    with _qdrant_guard:
+        try:
+            client = get_qdrant_client()
+            client.get_collections()
+            return True
+        except Exception:
+            return False
+        finally:
+            release_qdrant_client()
 
 
 def with_qdrant(operation):

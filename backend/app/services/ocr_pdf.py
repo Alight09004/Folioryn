@@ -71,10 +71,21 @@ def _ocr(image, language: str) -> tuple[str, float | None]:
     # inside the private ingestion temp directory, and inspect size before read.
     private_temp = Path(__file__).resolve().parents[2] / "data" / "ingestion_tmp"
     private_temp.mkdir(parents=True, exist_ok=True)
+    # Strip application secrets (DB/R2/Qdrant/Gemini) from the untrusted OCR child env.
+    child_env = {
+        "PATH": os.getenv("PATH", ""),
+        "OMP_THREAD_LIMIT": "1",
+        "LC_ALL": os.getenv("LC_ALL", "C.UTF-8"),
+    }
+    if tessdata:
+        child_env["TESSDATA_PREFIX"] = tessdata
+    elif os.getenv("TESSDATA_PREFIX"):
+        child_env["TESSDATA_PREFIX"] = os.environ["TESSDATA_PREFIX"]
     with tempfile.TemporaryFile(dir=private_temp) as output:
         try:
             result = subprocess.run(args, input=stream.getvalue(), stdout=output,
                                     stderr=subprocess.DEVNULL, shell=False, check=False,
+                                    env=child_env,
                                     timeout=int(os.getenv("OCR_PAGE_TIMEOUT_SECONDS", "90")))
         except subprocess.TimeoutExpired as exc:
             raise ExtractionError("ocr_timeout", "OCR page exceeded its time limit") from exc

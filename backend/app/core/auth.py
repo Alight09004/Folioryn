@@ -47,8 +47,9 @@ def validate_browser_mutation(request: Request) -> None:
         if request.headers.get("X-Folioryn-Request") != "1":
             raise HTTPException(403, "Request confirmation header is required")
         origin = request.headers.get("Origin")
-        allowed = os.getenv("FRONTEND_ORIGIN", "http://127.0.0.1:3000").rstrip("/")
-        if origin and origin.rstrip("/") != allowed:
+        allowed_raw = os.getenv("FRONTEND_ORIGIN", "http://127.0.0.1:3000")
+        allowed = {item.strip().rstrip("/") for item in allowed_raw.split(",") if item.strip()}
+        if origin and origin.rstrip("/") not in allowed:
             raise HTTPException(403, "Request origin is not allowed")
 
 

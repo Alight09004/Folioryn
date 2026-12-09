@@ -257,10 +257,11 @@ def test_source_citation_requires_owned_book(workspace, monkeypatch):
 
 def test_register_password_policy(workspace):
     alice, _, _, _ = workspace
-    for weak in ("Ab!1234", "lowercase!123", "NoSymbol123"):
+    for weak in ("Short!123", "aaaaaaaaaaaaaaa", "password1234567", "policy123456789"):
         resp = alice.post("/auth/register", json={"email": "policy@example.test", "password": weak}, headers=MUTATION)
         assert resp.status_code == 422, f"Expected 422 for {weak}, got {resp.status_code}"
-    ok = alice.post("/auth/register", json={"email": "policy@example.test", "password": "Valid!99"}, headers=MUTATION)
+    # NIST SP 800-63B-4: 15+ char passphrase without forced uppercase/symbol works
+    ok = alice.post("/auth/register", json={"email": "policy@example.test", "password": "amber lantern by the quiet lake"}, headers=MUTATION)
     assert ok.status_code == 201, ok.text
 
 

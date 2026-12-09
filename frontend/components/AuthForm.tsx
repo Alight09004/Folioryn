@@ -26,9 +26,8 @@ function EyeIcon({ open }: { open: boolean }) {
 }
 
 function validateRegisterPassword(pw: string): string | null {
-  if (pw.length < 8) return "Mật khẩu cần tối thiểu 8 ký tự.";
-  if (!/[A-Z\p{Lu}]/u.test(pw)) return "Mật khẩu cần có ít nhất 1 chữ in hoa.";
-  if (!/[^\p{L}\p{N}\s]/u.test(pw)) return "Mật khẩu cần có ít nhất 1 ký hiệu đặc biệt (ví dụ: !, @, #, $...).";
+  if (pw.length < 15) return "Mật khẩu hoặc cụm mật khẩu cần tối thiểu 15 ký tự.";
+  if (new Set(pw.trim()).size <= 2) return "Mật khẩu quá đơn giản; hãy chọn cụm từ đa dạng hơn.";
   return null;
 }
 
@@ -37,8 +36,8 @@ function friendlyAuthError(reason: unknown): string {
     if (reason.status === 401) return "Email hoặc mật khẩu chưa đúng.";
     if (reason.status === 409) return "Email này đã được đăng ký. Bạn hãy đăng nhập nhé.";
     if (reason.status === 422) {
-      if (reason.message.toLowerCase().includes("uppercase")) {
-        return "Mật khẩu cần tối thiểu 8 ký tự, gồm ít nhất 1 chữ in hoa và 1 ký hiệu đặc biệt.";
+      if (reason.message.toLowerCase().includes("password") || reason.message.toLowerCase().includes("passphrase")) {
+        return "Mật khẩu cần tối thiểu 15 ký tự (hỗ trợ cụm từ dài có dấu cách) và không quá phổ biến.";
       }
       return reason.message;
     }
@@ -270,10 +269,10 @@ export default function AuthForm() {
                     <input
                       id="reg-password"
                       type={showRegPw ? "text" : "password"}
-                      minLength={8}
+                      minLength={15}
                       required
                       autoComplete="new-password"
-                      placeholder="Tối thiểu 8 ký tự"
+                      placeholder="Tối thiểu 15 ký tự (hỗ trợ cụm từ dài)"
                       value={regPassword}
                       onChange={e => setRegPassword(e.target.value)}
                     />
@@ -286,7 +285,7 @@ export default function AuthForm() {
                       <EyeIcon open={showRegPw} />
                     </button>
                   </div>
-                  <span className="auth-pw-hint">Tối thiểu 8 ký tự, gồm ít nhất 1 chữ in hoa và 1 ký hiệu (ví dụ: `!`, `@`, `#`).</span>
+                  <span className="auth-pw-hint">Tối thiểu 15 ký tự (NIST SP 800-63B-4; hỗ trợ cụm từ dài có dấu cách).</span>
                 </div>
 
                 {isRegister && error && (
