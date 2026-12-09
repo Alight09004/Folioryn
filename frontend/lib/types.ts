@@ -20,6 +20,7 @@ export type Book = {
   source_language: string | null;
   canonical_version?: string | null;
   chapter_count: number; character_count: number; created_at: string;
+  translation_progress?: number | null; translation_status?: string | null;
 };
 export type IngestionJob = {
   id: string; book_id: string; status: string; stage: string; source_format: string;
@@ -72,6 +73,7 @@ export type Proposal = {
   source_unit_ids: string[]; provider: string; model: string;
 };
 export type SearchHit = {
+  source_id?: string;
   book_id: string; filename: string; text: string; score: number;
   chapter_id: string | null; source_unit_ids: string[]; source_locator: Record<string, unknown> | null;
   source_start?: number | null; source_end?: number | null; canonical_version?: string | null;

@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.models.book import Book
+from app.models.translation import TranslationJob
 from app.core.auth import owner_id, owned_book
 from app.services.storage import upload_file, delete_file
 from app.services.retrieval import index_book, delete_book_vectors
@@ -40,11 +41,44 @@ ALLOWED_TYPES = {
 }
 
 
-def _book_out(book: Book, owner: str | None) -> dict:
+def _translation_progress_map(db: Session, book_ids: list[str]) -> dict[str, tuple[int | None, str | None]]:
+    if not book_ids:
+        return {}
+    from app.services.translation_jobs import job_progress
+    jobs = db.scalars(
+        select(TranslationJob)
+        .where(TranslationJob.book_id.in_(book_ids))
+        .order_by(TranslationJob.created_at.desc())
+    ).all()
+    out: dict[str, tuple[int | None, str | None]] = {}
+    for job in jobs:
+        if job.book_id in out:
+            continue
+        prog = job_progress(db, job)
+        total = prog.get("total_units") or 0
+        done = prog.get("completed_units") or 0
+        if total > 0:
+            pct = min(100, max(0, round(done * 100 / total)))
+        else:
+            pct = 100 if job.status == "completed" else 0
+        out[job.book_id] = (pct, job.status)
+    return out
+
+
+def _book_out(
+    book: Book,
+    owner: str | None,
+    translation_info: tuple[int | None, str | None] | None = None,
+) -> dict:
     value = book.to_dict()
     if owner is not None:
         value.pop("storage_key", None)
         value.pop("normalized_storage_key", None)
+    if translation_info is not None:
+        value["translation_progress"], value["translation_status"] = translation_info
+    else:
+        value.setdefault("translation_progress", None)
+        value.setdefault("translation_status", None)
     return value
 
 
@@ -257,8 +291,9 @@ def list_books(
     )
 
     books = db.scalars(statement).all()
+    progress_map = _translation_progress_map(db, [b.id for b in books])
 
-    return [_book_out(book, owner) for book in books]
+    return [_book_out(book, owner, progress_map.get(book.id)) for book in books]
 
 
 # Retrieve book metadata
@@ -268,7 +303,8 @@ def get_book_details(
     db: Session = Depends(get_db),
 ):
     book = owned_book(db, book_id)
-    return _book_out(book, owner_id(db))
+    progress_map = _translation_progress_map(db, [book.id])
+    return _book_out(book, owner_id(db), progress_map.get(book.id))
 
 
 class BookUpdate(BaseModel):

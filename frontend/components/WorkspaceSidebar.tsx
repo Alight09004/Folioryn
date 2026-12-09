@@ -25,6 +25,8 @@ type WorkspaceSidebarProps = {
   onSelectTab?: (tab: BookTab) => void;
   onSelectConversation?: (conversationId: string) => void;
   onLogout: () => void;
+  translationProgress?: number | null;
+  translationStatus?: string | null;
 };
 
 function userInitials(profile: Profile | null): string {
@@ -54,6 +56,8 @@ export default function WorkspaceSidebar({
   onSelectTab,
   onSelectConversation,
   onLogout,
+  translationProgress,
+  translationStatus,
 }: WorkspaceSidebarProps) {
   const router = useRouter();
   const [collapsed, setCollapsed] = useState(false);
@@ -222,23 +226,58 @@ export default function WorkspaceSidebar({
   function renderBookTabLink(tab: BookTab, label: string, icon: React.ReactNode) {
     const isActive = activeSection === tab;
     const className = `lib-subnav-item${isActive ? " is-active" : ""}`;
+    const showTranslationBar =
+      tab === "translation" &&
+      ((translationProgress !== null && translationProgress !== undefined) ||
+        translationStatus === "queued" ||
+        translationStatus === "running" ||
+        translationStatus === "completed" ||
+        translationStatus === "paused");
+    const pct = Math.min(100, Math.max(0, translationProgress ?? 0));
+
+    const inner = (
+      <>
+        <span className="lib-subnav-row">
+          <span className="lib-subnav-main">
+            {icon}
+            <span>{label}</span>
+          </span>
+          {showTranslationBar && (
+            <span className="lib-nav-pct">
+              {translationStatus === "queued" && pct === 0 ? "Chờ" : `${pct}%`}
+            </span>
+          )}
+        </span>
+        {showTranslationBar && (
+          <span className="lib-nav-progress-track" aria-hidden="true">
+            <span
+              className={`lib-nav-progress-fill${pct >= 100 || translationStatus === "completed" ? " is-done" : ""}`}
+              style={{ width: `${pct}%` }}
+            />
+          </span>
+        )}
+      </>
+    );
+
     if (onSelectTab && currentBookId) {
       return (
         <button
           type="button"
           onClick={() => onSelectTab(tab)}
           aria-current={isActive ? "page" : undefined}
-          className={className}
+          className={`${className}${showTranslationBar ? " has-progress" : ""}`}
         >
-          {icon}
-          <span>{label}</span>
+          {inner}
         </button>
       );
     }
     return (
-      <Link href={bookTabHref(tab)} aria-current={isActive ? "page" : undefined} className={className}>
-        {icon}
-        <span>{label}</span>
+      <Link
+        href={bookTabHref(tab)}
+        aria-current={isActive ? "page" : undefined}
+        className={`${className}${showTranslationBar ? " has-progress" : ""}`}
+      >
+        {inner}
       </Link>
     );
   }

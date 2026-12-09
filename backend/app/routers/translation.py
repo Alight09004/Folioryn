@@ -377,6 +377,125 @@ def character_revisions(book_id: str, fact_id: str, db: Session = Depends(get_db
                  select(CharacterFactRevision).where(CharacterFactRevision.fact_id == fact_id).order_by(CharacterFactRevision.version)).all()]
 
 
+@router.post("/memory/extract")
+def extract_memory(
+    book_id: str,
+    target_language: str = Query(default="Vietnamese", min_length=2),
+    db: Session = Depends(get_db),
+):
+    from app.services.chapter_translation import provider_config
+    from app.services.translation import extract_book_memory
+
+    book = require_book(db, book_id)
+    rows = db.execute(
+        select(SourceUnit, Chapter)
+        .join(Chapter)
+        .where(
+            Chapter.book_id == book_id,
+            Chapter.canonical_version == book.canonical_version,
+            SourceUnit.document_role.notin_(("page_label", "contents")),
+        )
+        .order_by(Chapter.ordinal, SourceUnit.ordinal)
+        .limit(12)
+    ).all()
+    if not rows:
+        return {"glossary_added": 0, "characters_added": 0}
+
+    passages = [(u.id, unit_text(book, ch, u)) for u, ch in rows]
+    unit_chapter = {u.id: ch.ordinal for u, ch in rows}
+    provider, model = provider_config(for_job=True)
+    suggestions = extract_book_memory(passages, target_language, provider, model)
+
+    existing_terms = {
+        g.source_term.casefold()
+        for g in db.scalars(
+            select(GlossaryEntry).where(
+                GlossaryEntry.book_id == book_id,
+                GlossaryEntry.target_language == target_language,
+            )
+        ).all()
+    }
+    existing_facts = {
+        (f.character_name.casefold(), f.fact_kind, f.fact_key.casefold())
+        for f in db.scalars(select(CharacterFact).where(CharacterFact.book_id == book_id)).all()
+    }
+
+    g_added = 0
+    c_added = 0
+    for s in suggestions:
+        first_ch = min((unit_chapter.get(uid, 1) for uid in s.source_unit_ids), default=1)
+        if s.kind == "glossary":
+            term = (s.value.get("source_term") or "").strip()[:255]
+            trans = (s.value.get("translation") or "").strip()[:255]
+            if not term or not trans or term.casefold() in existing_terms:
+                continue
+            existing_terms.add(term.casefold())
+            item = GlossaryEntry(
+                book_id=book_id,
+                source_term=term,
+                target_language=target_language,
+                translation=trans,
+                locked=False,
+                approval="suggested",
+                provenance="ai",
+                known_from_chapter=first_ch,
+            )
+            db.add(item)
+            db.flush()
+            db.add(
+                GlossaryRevision(
+                    entry_id=item.id,
+                    version=1,
+                    translation=item.translation,
+                    locked=False,
+                    approval="suggested",
+                    provenance="ai",
+                    known_from_chapter=first_ch,
+                )
+            )
+            g_added += 1
+        elif s.kind == "character":
+            cname = (s.value.get("character_name") or "").strip()[:255]
+            fkind = (s.value.get("fact_kind") or "attribute").strip()
+            if fkind not in {"alias", "relationship", "attribute", "pronoun", "address"}:
+                fkind = "attribute"
+            fkey = (s.value.get("fact_key") or fkind).strip()[:255]
+            fval = (s.value.get("fact_value") or "").strip()[:500]
+            sig = (cname.casefold(), fkind, fkey.casefold())
+            if not cname or not fval or sig in existing_facts:
+                continue
+            existing_facts.add(sig)
+            fact = CharacterFact(
+                book_id=book_id,
+                character_name=cname,
+                fact_kind=fkind,
+                fact_key=fkey,
+                fact_value=fval,
+                valid_from=1,
+                valid_until=None,
+                approval="suggested",
+                provenance="ai",
+                known_from_chapter=first_ch,
+            )
+            db.add(fact)
+            db.flush()
+            db.add(
+                CharacterFactRevision(
+                    fact_id=fact.id,
+                    version=1,
+                    fact_value=fact.fact_value,
+                    valid_until=None,
+                    approval="suggested",
+                    provenance="ai",
+                    known_from_chapter=first_ch,
+                )
+            )
+            c_added += 1
+
+    _commit(db)
+    return {"glossary_added": g_added, "characters_added": c_added}
+
+
 @router.post("/chapters/{chapter_id}/translate", response_model=TranslationProgress)
 def translate(book_id: str, chapter_id: str, body: TranslateRequest, db: Session = Depends(get_db)):
     if os.getenv("PHASE_C_PRIVATE_ENABLED") == "1":

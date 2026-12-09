@@ -141,6 +141,18 @@ export default function LibraryWorkspace() {
     return () => clearInterval(timer);
   }, [jobs, refresh]);
 
+  useEffect(() => {
+    const hasActiveBook = books.some(
+      b =>
+        !["ready", "failed", "canceled", "ocr_required", "needs_review"].includes(b.extraction_status || b.status) ||
+        b.translation_status === "queued" ||
+        b.translation_status === "running",
+    );
+    if (!hasActiveBook) return;
+    const timer = setInterval(() => void refresh(), 4000);
+    return () => clearInterval(timer);
+  }, [books, refresh]);
+
   async function upload(event: FormEvent) {
     event.preventDefault();
     if (!file) return;
@@ -314,7 +326,7 @@ export default function LibraryWorkspace() {
                     onChange={event => setFile(event.target.files?.[0] || null)}
                   />
                   <button className="button" type="submit" disabled={!file || busy}>
-                    {busy ? "Đang tải lên…" : "Tải lên riêng tư"}
+                    {busy ? "Đang tải lên…" : "Tải lên"}
                   </button>
                 </div>
                 <p className="small muted" style={{ marginTop: 14, marginBottom: 0 }}>
@@ -509,6 +521,28 @@ export default function LibraryWorkspace() {
                               </div>
                               <div className="lib-progress-track">
                                 <div className="lib-progress-fill is-success" style={{ width: "100%" }} />
+                              </div>
+                              <div className="lib-card-progress-row">
+                                <span className="muted">Tiến trình dịch</span>
+                                <span className={book.translation_status === "completed" ? "lib-text-success" : ""}>
+                                  {book.translation_status === "completed"
+                                    ? "Đã dịch 100%"
+                                    : book.translation_status === "running"
+                                    ? `Đang dịch ${book.translation_progress ?? 0}%`
+                                    : book.translation_status === "queued"
+                                    ? `Đang chờ dịch ${book.translation_progress ?? 0}%`
+                                    : book.translation_status === "paused"
+                                    ? `Tạm dừng ${book.translation_progress ?? 0}%`
+                                    : book.translation_status === "failed"
+                                    ? `Lỗi dịch (${book.translation_progress ?? 0}%)`
+                                    : "Chưa dịch 0%"}
+                                </span>
+                              </div>
+                              <div className="lib-progress-track">
+                                <div
+                                  className={`lib-progress-fill ${book.translation_status === "completed" ? "is-success" : "is-active"}`}
+                                  style={{ width: `${book.translation_progress ?? 0}%` }}
+                                />
                               </div>
                               <div className="lib-card-progress-row">
                                 <span className="muted">Dung lượng văn bản</span>
