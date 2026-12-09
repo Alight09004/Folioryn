@@ -18,11 +18,12 @@ test.describe("Folioryn Portfolio E2E (Mocked Provider)", () => {
 
     // 2. Open upload drawer and upload a small TXT book
     await page.getByRole("button", { name: /Tải sách lên/i }).click();
-    await page.locator('input[type="file"]').setInputFiles({
+    await page.locator("#book-file").setInputFiles({
       name: "lantern-smoke.txt",
       mimeType: "text/plain",
       buffer: Buffer.from("Chapter 1\n\nOld Behrman painted the last leaf on the wall in the storm."),
     });
+    await page.locator('#upload button[type="submit"]').click();
     await expect(page.getByText("lantern-smoke").first()).toBeVisible({ timeout: 30_000 });
 
     // 3. Open book workspace -> Reader & Ask AI
