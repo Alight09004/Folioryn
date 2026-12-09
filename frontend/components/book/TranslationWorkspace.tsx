@@ -105,6 +105,16 @@ export default function TranslationWorkspace({
   onOpenReader,
 }: TranslationWorkspaceProps) {
   const [chapterFilter, setChapterFilter] = useState<"all" | "completed" | "paused" | "failed" | "pending">("all");
+  const [editingLang, setEditingLang] = useState(false);
+
+  async function updateSourceLanguage(nextCode: string) {
+    if (!book || !nextCode || nextCode === book.source_language) {
+      setEditingLang(false);
+      return;
+    }
+    await act(() => api(`/storage/books/${book.id}`, { method: "PATCH", ...json({ source_language: nextCode }) }));
+    setEditingLang(false);
+  }
 
   const activeJob = jobs[0] || null;
   const activeJobRunning = Boolean(activeJob && ["queued", "running", "waiting_retry"].includes(activeJob.status));
@@ -159,6 +169,36 @@ export default function TranslationWorkspace({
           <div className="tr-topbar-title-row">
             <h1>Translation Workspace</h1>
             <span className="lib-lang-pill">{bookLangLabel} → Tiếng Việt</span>
+            {book && (editingLang || ["und", "mul", "vi"].includes(book.source_language || "")) ? (
+              <label className="small muted" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <span>Sửa nguồn:</span>
+                <select
+                  aria-label="Chọn ngôn ngữ nguồn"
+                  disabled={busy}
+                  value={book.source_language || "und"}
+                  onChange={e => void updateSourceLanguage(e.target.value)}
+                  style={{ fontSize: 12, padding: "2px 6px", borderRadius: 6 }}
+                >
+                  <option value="zh-cn">简体中文 (Trung Giản thể)</option>
+                  <option value="zh-tw">繁體中文 (Trung Phồn thể)</option>
+                  <option value="zh">中文 (Tiếng Trung)</option>
+                  <option value="ja">日本語 (Tiếng Nhật)</option>
+                  <option value="ko">한국어 (Tiếng Hàn)</option>
+                  <option value="en">English</option>
+                  <option value="fr">Français</option>
+                  <option value="vi">Tiếng Việt</option>
+                </select>
+              </label>
+            ) : book ? (
+              <button
+                type="button"
+                className="chat-action-btn"
+                onClick={() => setEditingLang(true)}
+                title="Sửa ngôn ngữ nguồn nếu nhận diện chưa đúng"
+              >
+                Đổi ngôn ngữ
+              </button>
+            ) : null}
           </div>
           <p className="small muted">{bookTitle} · Tự động nhận diện ngôn ngữ nguồn</p>
         </div>

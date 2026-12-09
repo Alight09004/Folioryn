@@ -124,3 +124,88 @@ def test_multilingual_rag_eval_preserves_original_cjk_script(monkeypatch):
         res = rag.ask_book(case["question"], f"book-{case['id']}")
         assert res["status"] == "answered"
         assert case["expected_script_sample"] in res["citations"][0]["text"]
+
+
+def test_chinese_pinyin_with_english_header_not_misclassified_as_vietnamese():
+    pinyin_pdf_text = (
+        "Lesson 1: Greeting and Family\n"
+        "Nǐ hǎo! Wǒ shì xuéshēng. Tā shì lǎoshī. Xièxie nǐ! Zàijiàn!\n"
+        "你好！我是学生。他是老师。谢谢你！再见！\n"
+        "Bàba māma hěn hǎo. Wǒmen dōu xǐhuan xuéxí Zhōngwén.\n"
+        "爸爸妈妈很好。我们都喜欢学习中文。\n"
+    ) * 4
+    detected = detect_source_language(pinyin_pdf_text)
+    assert detected.code in {"zh-cn", "zh"}
+    assert detected.code != "vi"
+
+
+def test_real_vietnamese_still_detected_accurately():
+    vi_text = (
+        "Buổi sáng mùa đông năm ấy, cô gái trẻ ngồi bên khung cửa sổ nhìn những chiếc lá cuối cùng "
+        "trên bức tường gạch cũ kỹ ngoài sân trong cơn gió lạnh buốt giá. "
+    ) * 2
+    assert detect_source_language(vi_text).code == "vi"
+
+
+def test_chinese_without_pinyin_traditional_and_mixed_en_zh():
+    zh_plain = "这是一个关于希望与坚持的故事。在寒冷的冬天里，老画家在墙上画下了最后一片叶子。" * 2
+    zh_trad = "這是一個關於希望與堅持的故事。在寒冷的冬天裡，老畫家在牆上畫下了最後一片葉子。" * 2
+    zh_en = (
+        "Chapter 1 Introduction. In this bilingual edition we read: "
+        "老画家在暴风雨的夜晚画下了最后一片叶子，让年轻的女孩重新燃起了生活的勇气。"
+    ) * 2
+    assert detect_source_language(zh_plain).code in {"zh-cn", "zh"}
+    assert detect_source_language(zh_trad).code in {"zh-tw", "zh"}
+    assert detect_source_language(zh_en).code in {"zh-cn", "zh"}
+
+
+def test_manual_source_language_override_endpoint_unlocks_translation():
+    from fastapi.testclient import TestClient
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    from app.core.database import Base, get_db
+    from app.core.rate_limit import reset_rate_limits
+    from app.main import app
+
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+    def override_db():
+        db = factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_db
+    reset_rate_limits()
+    headers = {"X-Folioryn-Request": "1", "Origin": "http://127.0.0.1:3000"}
+    try:
+        with TestClient(app) as client:
+            reg = client.post(
+                "/auth/register",
+                json={"email": "pinyin@example.test", "password": "amber lantern by the quiet lake"},
+                headers=headers,
+            )
+            assert reg.status_code == 201
+            # Upload a book that might have been misclassified earlier and override to zh-cn
+            up = client.post(
+                "/storage/upload",
+                files={"file": ("pinyin-sample.txt", "你好！我是学生。Nǐ hǎo!".encode("utf-8"))},
+                headers=headers,
+            )
+            assert up.status_code == 201
+            book_id = up.json()["book"]["id"]
+            patched = client.patch(
+                f"/storage/books/{book_id}",
+                json={"source_language": "zh-CN"},
+                headers=headers,
+            )
+            assert patched.status_code == 200
+            assert patched.json()["source_language"] == "zh-cn"
+    finally:
+        reset_rate_limits()
+        app.dependency_overrides.clear()
+        engine.dispose()
