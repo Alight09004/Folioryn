@@ -4,6 +4,7 @@ An outline is evidence of a section only when its destination and visible
 heading agree. Technical translation windows are never called chapters.
 """
 
+from collections import Counter
 import re
 import statistics
 import unicodedata
@@ -15,6 +16,22 @@ import pdfplumber
 from app.services.parsers.base import Extraction, ParsedBlock
 
 STRUCTURE_VERSION = "d1-structure-v2"
+
+_CHAPTER_GUARD_RE = re.compile(
+    r"^(?:chapter|part|book|chương|phần)\s+(?:\d+|[IVXLC]+)\b"
+    r"|^第[一二三四五六七八九十百千0-9０-９]+[章話節回巻部編]"
+    r"|^제\s*\d+\s*[장화편부]",
+    re.I,
+)
+_FOOTER_PAGE_NUM_RE = re.compile(
+    r"^(?:[-—–•]\s*)?(?:(?:page|trang|p\.?)\s*)?\d{1,4}(?:\s*/\s*\d{1,4})?(?:\s*[-—–•])?$"
+    r"|^第\s*\d{1,4}\s*[页頁]$",
+    re.I,
+)
+
+
+def _running_template(line: str) -> str:
+    return re.sub(r"\d+", "#", " ".join(line.split())).lower()
 
 
 def _fold(value: str) -> str:
@@ -133,7 +150,16 @@ def structure_pdf(extracted: Extraction, outline: list[Heading],
                     by_page.setdefault(item.page, []).append(item)
                 break
         inferred = []
-        heading_pattern = re.compile(r"^(?:chapter|part|book|chương|phần)\s+(?:\d+|[IVXLC]+)\b.{0,100}$", re.I)
+        heading_pattern = re.compile(
+            r"^(?:"
+            r"(?:chapter|part|book|chương|phần)\s+(?:\d+|[IVXLC]+)\b.{0,100}"
+            r"|第[一二三四五六七八九十百千0-9０-９]+[章話節回巻部編].{0,80}"
+            r"|(?:序章|終章|プロローグ|エピローグ).{0,60}"
+            r"|제\s*\d+\s*[장화편부].{0,80}"
+            r"|(?:프롤로그|에필로그).{0,60}"
+            r")$",
+            re.I,
+        )
         for block in extracted.blocks:
             page = block.locator.get("page")
             if isinstance(page, int):
@@ -145,6 +171,19 @@ def structure_pdf(extracted: Extraction, outline: list[Heading],
                 by_page.setdefault(item.page, []).append(item)
     warnings = list(extracted.warnings)
     blocks: list[ParsedBlock] = []
+    page_blocks = [b for b in extracted.blocks if isinstance(b.locator.get("page"), int)]
+    page_count = len({b.locator.get("page") for b in page_blocks})
+    repeat_threshold = 2 if page_count in (2, 3) else max(2, page_count // 3)
+    top_counter = Counter(
+        _running_template(b.text.splitlines()[0])
+        for b in page_blocks
+        if b.text.splitlines() and len(b.text.splitlines()[0].strip()) <= 100
+    )
+    bottom_counter = Counter(
+        _running_template(b.text.splitlines()[-1])
+        for b in page_blocks
+        if b.text.splitlines() and len(b.text.splitlines()[-1].strip()) <= 100
+    )
     main_seen = False
     back_seen = False
     printed_offset: int | None = None
@@ -195,20 +234,35 @@ def structure_pdf(extracted: Extraction, outline: list[Heading],
         if page_role == "main" and back_seen:
             page_role = "back_matter"
         first = 0
-        if len(lines) > 1 and lines[0].strip().isdigit():
-            number = int(lines[0].strip())
-            offset = page - number
-            if printed_offset is None:
-                printed_offset = offset
-            if offset == printed_offset:
-                blocks.append(ParsedBlock(lines[0], "page_label", {**original.locator,
-                    "printed_page_label": lines[0].strip()}, {"role": "page_label", "translate_default": False}))
-                first = 1
-            else:
-                warnings.append(f"printed_page_label_unverified_page:{page}")
+        end_limit = len(lines)
+        if len(lines) > 1:
+            top_line = lines[0].strip()
+            if top_line and not _CHAPTER_GUARD_RE.match(top_line) and not (0 in boundaries):
+                if top_line.isdigit():
+                    number = int(top_line)
+                    offset = page - number
+                    if printed_offset is None:
+                        printed_offset = offset
+                    if offset == printed_offset:
+                        blocks.append(ParsedBlock(lines[0], "page_label", {**original.locator,
+                            "printed_page_label": top_line}, {"role": "page_label", "translate_default": False}))
+                        first = 1
+                    else:
+                        warnings.append(f"printed_page_label_unverified_page:{page}")
+                elif len(top_line) <= 100 and page_count >= 2 and top_counter[_running_template(top_line)] >= repeat_threshold:
+                    warnings.append(f"repeated_running_header_page:{page}")
+                    first = 1
+            if end_limit - first > 1:
+                bot_line = lines[-1].strip()
+                if bot_line and not _CHAPTER_GUARD_RE.match(bot_line) and not ((end_limit - 1) in boundaries):
+                    if _FOOTER_PAGE_NUM_RE.match(bot_line) or (
+                        len(bot_line) <= 100 and page_count >= 2 and bottom_counter[_running_template(bot_line)] >= repeat_threshold
+                    ):
+                        warnings.append(f"repeated_running_footer_page:{page}")
+                        end_limit -= 1
         cursor = first
         for index in sorted(boundaries):
-            if index < cursor:
+            if index < cursor or index >= end_limit:
                 continue
             if index > cursor:
                 role = "back_matter" if back_seen else page_role
@@ -224,14 +278,14 @@ def structure_pdf(extracted: Extraction, outline: list[Heading],
                  "structure_confidence": heading.confidence,
                  "translate_default": role == "main"}))
             cursor = index + 1
-        if cursor < len(lines):
-            tail = lines[cursor:]
+        if cursor < end_limit:
+            tail = lines[cursor:end_limit]
             # An explicit end marker followed by publisher language is strong
             # evidence of back matter, even when both share a physical page.
             marker = next((i for i, line in enumerate(tail) if _fold(line) == "the end"), None)
-            groups = [(cursor, len(lines), page_role)] if marker is None else [
+            groups = [(cursor, end_limit, page_role)] if marker is None else [
                 (cursor, cursor + marker + 1, page_role),
-                (cursor + marker + 1, len(lines), "back_matter")]
+                (cursor + marker + 1, end_limit, "back_matter")]
             if marker is not None:
                 back_seen = True
             for left, right, role in groups:

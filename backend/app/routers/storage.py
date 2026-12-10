@@ -61,7 +61,10 @@ def _translation_progress_map(db: Session, book_ids: list[str]) -> dict[str, tup
             pct = min(100, max(0, round(done * 100 / total)))
         else:
             pct = 100 if job.status == "completed" else 0
-        out[job.book_id] = (pct, job.status)
+        effective_status = job.status
+        if total > 0 and done >= total and job.status == "failed":
+            effective_status = "completed"
+        out[job.book_id] = (pct, effective_status)
     return out
 
 
@@ -310,6 +313,7 @@ def get_book_details(
 class BookUpdate(BaseModel):
     title: str | None = Field(default=None, max_length=255)
     author: str | None = Field(default=None, max_length=255)
+    source_language: str | None = Field(default=None, max_length=24)
 
 
 @router.patch("/books/{book_id}")
@@ -328,6 +332,12 @@ def update_book_details(
     if "author" in fields:
         cleaned_author = (body.author or "").strip()
         book.author = cleaned_author or None
+    if "source_language" in fields:
+        from app.services.source_language import SUPPORTED_SOURCE_CODES, normalize_language_code
+        norm_lang = normalize_language_code(body.source_language)
+        if norm_lang not in (SUPPORTED_SOURCE_CODES | {"und", "mul"}):
+            raise HTTPException(status_code=422, detail="Unsupported source language code")
+        book.source_language = norm_lang
     commit_changes(db)
     db.refresh(book)
     return _book_out(book, owner_id(db))

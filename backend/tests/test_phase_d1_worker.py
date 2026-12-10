@@ -138,9 +138,17 @@ def test_restart_idempotent_vectors_and_translation_source(isolated):
                               .order_by(Chapter.ordinal)).all()
         assert "Mara" in source_access.chapter_text(book, chapters[0])
         assert "captain" in source_access.chapter_text(book, chapters[1])
-        translation_job = create_job(db, book_id, "Vietnamese", str(uuid.uuid4()),
-            max_requests=20, max_tokens=100000, max_cost_microusd=0,
-            cost_rate_microusd_per_million=0, max_batch_units=2, max_attempts=3)
+        from app.models.translation import TranslationJob
+        translation_job = db.scalar(
+            select(TranslationJob).where(
+                TranslationJob.book_id == book_id,
+                TranslationJob.target_language == "Vietnamese",
+            )
+        )
+        if translation_job is None:
+            translation_job = create_job(db, book_id, "Vietnamese", str(uuid.uuid4()),
+                max_requests=20, max_tokens=100000, max_cost_microusd=0,
+                cost_rate_microusd_per_million=0, max_batch_units=2, max_attempts=3)
         assert translation_job.source_hash == book.normalized_sha256
     ids = set(vectors.points)
     with factory() as db:

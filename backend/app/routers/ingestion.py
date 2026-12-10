@@ -7,7 +7,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -334,6 +334,19 @@ def upload(file: UploadFile = File(...), idempotency_key: str | None = Header(de
                 raise HTTPException(400, exc.code) from exc
             original_hash = digest.hexdigest()
             owner = owner_id(db)
+            max_books = int(os.getenv("DEMO_MAX_BOOKS_PER_USER", "0") or "0")
+            if max_books > 0:
+                book_count = db.scalar(select(func.count(Book.id)).where(Book.owner_id == owner)) or 0
+                if book_count >= max_books:
+                    raise HTTPException(429, f"Tài khoản demo giới hạn tối đa {max_books} cuốn sách.")
+            max_active = int(os.getenv("DEMO_MAX_ACTIVE_JOBS_PER_USER", "0") or "0")
+            if max_active > 0:
+                active_count = db.scalar(select(func.count(IngestionJob.id)).where(
+                    IngestionJob.owner_id == owner,
+                    IngestionJob.status.in_(("queued", "running")),
+                )) or 0
+                if active_count >= max_active:
+                    raise HTTPException(429, "Bạn đang có sách khác đang xử lý. Vui lòng chờ hoàn tất.")
             key = hashlib.sha256(f"{owner}:{idempotency_key}".encode()).hexdigest() if idempotency_key else str(uuid.uuid4())
             existing = db.scalar(select(IngestionJob).where(IngestionJob.request_key == key))
             if existing:

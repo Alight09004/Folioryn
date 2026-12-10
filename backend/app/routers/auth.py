@@ -1,6 +1,7 @@
 """Private workspace registration, session, settings, export, and deletion endpoints."""
 
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -13,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.core.auth import (COOKIE, EMAIL, SESSION_DAYS, authenticated_db, new_session,
                            owner_id, password_hash, validate_browser_mutation, verify_password)
+from app.core.rate_limit import enforce_rate_limit
 from app.core.database import get_db
 from app.models import (Book, CharacterFact, Conversation, ConversationMessage,
                         ExtractionRun, GlossaryEntry, LoginSession,
@@ -32,19 +34,37 @@ class LoginCredentials(BaseModel):
     password: str = Field(min_length=1, max_length=256)
 
 
+_COMMON_WEAK_PASSWORDS = {
+    "password1234567",
+    "password12345678",
+    "123456789012345",
+    "1234567890123456",
+    "qwertyuiopasdfg",
+    "qwerty123456789",
+    "letmein12345678",
+    "welcome12345678",
+    "foliorynpassword",
+    "correcthorsebattery",
+}
+
+
 class RegisterCredentials(BaseModel):
     email: str = Field(min_length=3, max_length=320)
-    password: str = Field(min_length=8, max_length=256)
+    password: str = Field(min_length=15, max_length=256)
+    invite_code: str | None = Field(default=None, max_length=128)
 
     @field_validator("password")
     @classmethod
-    def validate_password_complexity(cls, value: str) -> str:
-        has_upper = any(ch.isupper() for ch in value)
-        has_symbol = any(not ch.isalnum() and not ch.isspace() for ch in value)
-        if not has_upper or not has_symbol:
-            raise ValueError(
-                "Password must be at least 8 characters and include at least one uppercase letter and one symbol"
-            )
+    def validate_nist_passphrase(cls, value: str) -> str:
+        # NIST SP 800-63B-4: >= 15 chars for single-factor, passphrase-friendly,
+        # no arbitrary composition rules, reject repetitive or common passwords.
+        stripped = value.strip()
+        if len(value) < 15 or not stripped:
+            raise ValueError("Password or passphrase must be at least 15 characters")
+        if len(set(stripped)) <= 2:
+            raise ValueError("Password is too repetitive; choose a stronger passphrase")
+        if stripped.lower() in _COMMON_WEAK_PASSWORDS:
+            raise ValueError("This passphrase is too common; please choose another")
         return value
 
 
@@ -109,17 +129,27 @@ def _profile(db: Session, user: User) -> dict:
 
 
 def _set_cookie(response: Response, token: str):
+    samesite = os.getenv("AUTH_COOKIE_SAMESITE", "lax").lower()
+    if samesite not in {"lax", "strict", "none"}:
+        samesite = "lax"
     response.set_cookie(COOKIE, token, max_age=SESSION_DAYS * 86400, httponly=True,
                         secure=os.getenv("AUTH_COOKIE_SECURE", "0") == "1",
-                        samesite="strict", path="/")
+                        samesite=samesite, path="/")
 
 
-@router.post("/register", status_code=201, response_model=Profile)
+@router.post("/register", status_code=201, response_model=Profile,
+             dependencies=[Depends(enforce_rate_limit("auth_register", 30, 60))])
 def register(body: RegisterCredentials, request: Request, response: Response, db: Session = Depends(get_db)):
     validate_browser_mutation(request)
+    expected_invite = (os.getenv("REGISTRATION_INVITE_CODE") or "").strip()
+    if expected_invite and not hmac.compare_digest(body.invite_code or "", expected_invite):
+        raise HTTPException(403, "Valid invite code is required to register on this demo")
     email = body.email.strip().lower()
     if not EMAIL.fullmatch(email):
         raise HTTPException(422, "A valid email address is required")
+    local_part = email.split("@", 1)[0]
+    if len(local_part) >= 4 and local_part in body.password.lower():
+        raise HTTPException(422, "Passphrase should not contain your email address")
     user = User(email=email, password_hash=password_hash(body.password))
     db.add(user)
     try:
@@ -132,7 +162,8 @@ def register(body: RegisterCredentials, request: Request, response: Response, db
     return _profile(db, user)
 
 
-@router.post("/login", response_model=Profile)
+@router.post("/login", response_model=Profile,
+             dependencies=[Depends(enforce_rate_limit("auth_login", 30, 60))])
 def login(body: LoginCredentials, request: Request, response: Response, db: Session = Depends(get_db)):
     validate_browser_mutation(request)
     user = db.scalar(select(User).where(User.email == body.email.strip().lower()))

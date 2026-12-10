@@ -1,0 +1,28 @@
+{
+  "version": "translation_eval_v1",
+  "description": "Controlled 3-way translation ablation dataset (Baseline A Direct vs Baseline B Glossary vs Folioryn Full Harness).",
+  "target_language": "Vietnamese",
+  "locked_glossary": [
+    {"source": "Mr. Pneumonia", "target": "Lão Viêm Phổi", "locked": true},
+    {"source": "Greenwich Village", "target": "Greenwich Village", "locked": true},
+    {"source": "lantern", "target": "chiếc đèn lồng", "locked": true}
+  ],
+  "character_memory": [
+    {"name": "Johnsy", "pronouns": "cô / em", "role": "young painter"},
+    {"name": "Sue", "pronouns": "cô / chị", "role": "Johnsy's roommate"},
+    {"name": "Old Behrman", "pronouns": "ông / cụ", "role": "elderly painter downstairs"}
+  ],
+  "chapter_recap": "Johnsy fell ill with pneumonia and believed she would die when the last ivy leaf fell. Sue asked Old Behrman to pose as a model.",
+  "units": [
+    {
+      "id": "u1",
+      "chapter": 1,
+      "source": "Mr. Pneumonia was not a nice old gentleman in Greenwich Village."
+    },
+    {
+      "id": "u2",
+      "chapter": 2,
+      "source": "In the morning, Sue told Johnsy that Old Behrman had died after going out with a lantern in the storm."
+    }
+  ]
+}

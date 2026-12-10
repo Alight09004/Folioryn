@@ -1,0 +1,46 @@
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.13.4
+    restart: unless-stopped
+    volumes:
+      - qdrant_data:/qdrant/storage
+    ports:
+      - "127.0.0.1:6333:6333"
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    env_file:
+      - ./backend/.env
+    environment:
+      QDRANT_URL: http://qdrant:6333
+      AUTH_COOKIE_SECURE: "1"
+    depends_on:
+      - qdrant
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.worker
+    env_file:
+      - ./backend/.env
+    environment:
+      QDRANT_URL: http://qdrant:6333
+      PHASE_D1_PRIVATE_ENABLED: "1"
+      PHASE_C_PRIVATE_ENABLED: "1"
+    depends_on:
+      - qdrant
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+    tmpfs:
+      - /app/data/ingestion_tmp:size=256M
+
+volumes:
+  qdrant_data:

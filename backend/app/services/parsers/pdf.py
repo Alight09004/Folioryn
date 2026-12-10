@@ -13,10 +13,34 @@ from .base import Extraction, ExtractionError, ParsedBlock
 
 _HYPHEN_END_RE = re.compile(r"([A-Za-zÀ-ỹ]{2,})-$")
 _LOWER_WORD_START_RE = re.compile(r"^[a-zà-ỹ]{2,}")
+_CJK_SPACE_RE = re.compile(r"([\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\u3000-\u303f\uff00-\uffef])\s+([\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\u3000-\u303f\uff00-\uffef])")
+
+
+_CHAPTER_GUARD_RE = re.compile(
+    r"^(?:chapter|part|book|chương|phần)\s+(?:\d+|[IVXLC]+)\b"
+    r"|^第[一二三四五六七八九十百千0-9０-９]+[章話節回巻部編]"
+    r"|^제\s*\d+\s*[장화편부]",
+    re.I,
+)
+_FOOTER_PAGE_NUM_RE = re.compile(
+    r"^(?:[-—–•]\s*)?(?:(?:page|trang|p\.?)\s*)?\d{1,4}(?:\s*/\s*\d{1,4})?(?:\s*[-—–•])?$"
+    r"|^第\s*\d{1,4}\s*[页頁]$",
+    re.I,
+)
+
+
+def _running_template(line: str) -> str:
+    return re.sub(r"\d+", "#", " ".join(line.split())).lower()
+
+
+def _is_cjk_dominant(text: str) -> bool:
+    cjk = sum(1 for ch in text if 0x4E00 <= ord(ch) <= 0x9FFF or 0x3040 <= ord(ch) <= 0x30FF or 0xAC00 <= ord(ch) <= 0xD7AF)
+    latin = sum(1 for ch in text if ("A" <= ch <= "Z") or ("a" <= ch <= "z") or (0x00C0 <= ord(ch) <= 0x024F))
+    return cjk >= 2 and cjk >= latin
 
 
 def _join_line_words(line_words: list[tuple[str, float, float]]) -> str:
-    """Join words in a visual line, reconstructing letter-spaced headings when gaps distinguish words."""
+    """Join words in a visual line, reconstructing letter-spaced headings and collapsing intra-CJK gaps."""
     if not line_words:
         return ""
     texts = [w[0] for w in line_words]
@@ -31,23 +55,34 @@ def _join_line_words(line_words: list[tuple[str, float, float]]) -> str:
                 if gap > threshold:
                     out.append(" ")
                 out.append(texts[i])
-            return "".join(out)
-    return " ".join(texts)
+            joined = "".join(out)
+            return _CJK_SPACE_RE.sub(r"\1\2", _CJK_SPACE_RE.sub(r"\1\2", joined))
+    joined = " ".join(texts)
+    if _is_cjk_dominant(joined):
+        joined = _CJK_SPACE_RE.sub(r"\1\2", _CJK_SPACE_RE.sub(r"\1\2", joined))
+    return joined
 
 
 def _join_paragraph_lines(lines: list[str]) -> str:
-    """Join wrapped visual lines into a paragraph, de-hyphenating broken line-end words."""
+    """Join wrapped visual lines into a paragraph, preserving line breaks between Pinyin and CJK lines."""
     if not lines:
         return ""
     merged = lines[0].strip()
+    prev_cjk = _is_cjk_dominant(merged)
     for raw_line in lines[1:]:
         nxt = raw_line.strip()
         if not nxt:
             continue
-        if _HYPHEN_END_RE.search(merged) and _LOWER_WORD_START_RE.match(nxt):
+        nxt_cjk = _is_cjk_dominant(nxt)
+        if prev_cjk != nxt_cjk:
+            merged = f"{merged}\n{nxt}"
+        elif _HYPHEN_END_RE.search(merged) and _LOWER_WORD_START_RE.match(nxt):
             merged = merged[:-1] + nxt
+        elif prev_cjk and nxt_cjk:
+            merged = f"{merged}{nxt}"
         else:
             merged = f"{merged} {nxt}"
+        prev_cjk = nxt_cjk
     return merged.strip()
 
 
@@ -148,9 +183,9 @@ def extract(path: Path, max_pages: int = 1000, progress=None) -> Extraction:
                 progress(page_number, len(pdf.pages))
         if scanned:
             raise ExtractionError("ocr_required", "PDF contains image-only pages requiring OCR")
-        top_counter = Counter(lines[0][1] for lines in page_lines if lines)
-        bottom_counter = Counter(lines[-1][1] for lines in page_lines if lines)
-        repeat_threshold = max(2, len(page_lines) // 3) if len(page_lines) >= 4 else max(3, len(page_lines) // 2)
+        top_counter = Counter(_running_template(lines[0][1]) for lines in page_lines if lines and len(lines[0][1].strip()) <= 100)
+        bottom_counter = Counter(_running_template(lines[-1][1]) for lines in page_lines if lines and len(lines[-1][1].strip()) <= 100)
+        repeat_threshold = 2 if len(page_lines) in (2, 3) else (max(2, len(page_lines) // 3) if len(page_lines) >= 4 else 2)
         for page_number, lines in enumerate(page_lines, 1):
             paragraph = []
             last_bottom = None
@@ -165,9 +200,13 @@ def extract(path: Path, max_pages: int = 1000, progress=None) -> Extraction:
                     paragraph.clear()
             for line_number, line in enumerate(lines):
                 top, text, x0, bottom, column = line
-                if (line_number == 0 and top_counter[text] >= repeat_threshold) or (
-                    line_number == len(lines) - 1 and bottom_counter[text] >= repeat_threshold
-                ):
+                cleaned = text.strip()
+                tmpl = _running_template(cleaned)
+                is_header = (line_number == 0 and len(lines) > 1 and not _CHAPTER_GUARD_RE.match(cleaned)
+                             and len(cleaned) <= 100 and len(page_lines) >= 2 and top_counter[tmpl] >= repeat_threshold)
+                is_footer = (line_number == len(lines) - 1 and len(lines) > 1 and not _CHAPTER_GUARD_RE.match(cleaned)
+                             and (_FOOTER_PAGE_NUM_RE.match(cleaned) or (len(cleaned) <= 100 and len(page_lines) >= 2 and bottom_counter[tmpl] >= repeat_threshold)))
+                if is_header or is_footer:
                     flush()
                     warnings.append(f"repeated_running_text_page:{page_number}")
                     continue

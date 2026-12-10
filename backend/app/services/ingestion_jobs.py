@@ -19,7 +19,7 @@ from app.services.ingestion_index import upsert_batch, verify_ids
 from app.services.document_structure import STRUCTURE_VERSION
 from app.services.normalization import build
 from app.services.parsers.base import Extraction, ExtractionError, ParsedBlock, sniff
-from app.services.source_language import detect_source_language
+from app.services.source_language import detect_source_language, ocr_languages_for_code
 from app.services.storage import download_limited, download_to_file, object_sha256, upload_stream
 
 LEASE_SECONDS = 90
@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 def _pdf_checkpointed(factory: sessionmaker, job_id: str, token: str, path: Path,
                       book_id: str, book_owner: str | None, source_hash: str) -> Extraction:
     """Persist each verified page before moving to the next; never OCR under a DB lock."""
-    from app.services.ocr_pdf import extract_page, open_documents
+    from app.services.ocr_pdf import extract_page, open_documents, probe_image_script
     if not book_owner:
         raise ExtractionError("owner_required", "Private OCR requires an owned book")
     deadline = time.monotonic() + MAX_STAGE_SECONDS
@@ -69,7 +69,22 @@ def _pdf_checkpointed(factory: sessionmaker, job_id: str, token: str, path: Path
         # Native pages provide a reliable OCR language hint, without assuming Vietnamese.
         hint = " ".join((page.extract_text() or "")[:500] for page in native.pages[:min(total, 4)])
         detected = detect_source_language(hint)
-        language = {"vi": "vie+eng", "fr": "fra+eng", "en": "eng"}.get(detected.code, "eng+vie")
+        if detected.code == "und" and total > 0 and hasattr(rendered, "__getitem__"):
+            # Bounded probe on page 1 for image-only PDFs so CJK scans never fall back to eng+vie.
+            from app.services.ocr_pdf import _render
+            try:
+                probe_img = _render(rendered, 0)
+            except (TypeError, IndexError, ExtractionError):
+                probe_img = None
+            if probe_img is not None:
+                try:
+                    probed = probe_image_script(probe_img)
+                finally:
+                    probe_img.close()
+                if probed:
+                    from app.services.source_language import LanguageResult
+                    detected = LanguageResult(probed, 0.85, "ocr_script_probed")
+        language = ocr_languages_for_code(detected.code)
         ocr_sample = ""
         running_chars = 0
         for page_number, page in enumerate(native.pages, 1):
@@ -94,10 +109,10 @@ def _pdf_checkpointed(factory: sessionmaker, job_id: str, token: str, path: Path
                 if saved.method in {"ocr", "hybrid"} and detected.code in {"und", "mul"}:
                     ocr_sample += " " + " ".join(block["text"] for block in record["blocks"]
                         if block["locator"].get("extraction_method") == "ocr")[:1600]
-                    if len(ocr_sample) >= 160:
+                    if len(ocr_sample) >= 60:
                         selected = detect_source_language(ocr_sample)
-                        if selected.code in {"en", "vi", "fr"}:
-                            language = {"en": "eng", "vi": "vie+eng", "fr": "fra+eng"}[selected.code]
+                        if selected.code not in {"und", "mul"}:
+                            language = ocr_languages_for_code(selected.code)
                             detected = selected
                 continue
             renew(factory, job_id, token)
@@ -111,10 +126,10 @@ def _pdf_checkpointed(factory: sessionmaker, job_id: str, token: str, path: Path
             if result.method in {"ocr", "hybrid"} and detected.code in {"und", "mul"}:
                 ocr_sample += " " + " ".join(block.text for block in result.blocks
                      if block.locator.get("extraction_method") == "ocr")[:1600]
-                if len(ocr_sample) >= 160:
+                if len(ocr_sample) >= 60:
                     selected = detect_source_language(ocr_sample)
-                    if selected.code in {"en", "vi", "fr"}:
-                        language = {"en": "eng", "vi": "vie+eng", "fr": "fra+eng"}[selected.code]
+                    if selected.code not in {"und", "mul"}:
+                        language = ocr_languages_for_code(selected.code)
                         detected = selected
             artifact = json.dumps({"blocks": [{"text": b.text, "kind": b.kind,
                   "locator": b.locator, "formatting": b.formatting} for b in result.blocks],

@@ -1,0 +1,38 @@
+{
+  "version": "multilingual_rag_v1",
+  "description": "Cross-language Vietnamese-question-to-CJK-source RAG evaluation fixtures.",
+  "cases": [
+    {
+      "id": "ja_cat_name",
+      "language": "ja",
+      "passage": "吾輩は猫である。名前はまだ無い。どこで生れたかとんと見当がつかぬ。",
+      "question": "Con mèo trong đoạn trích có tên chưa?",
+      "must_contain_any": ["chưa", "chưa có tên", "không có tên"],
+      "expected_script_sample": "吾輩は猫である"
+    },
+    {
+      "id": "ko_letter",
+      "language": "ko",
+      "passage": "어느 날 아침, 민수는 오래된 서랍 속에서 낡은 편지를 발견했다.",
+      "question": "Ai đã tìm thấy bức thư cũ trong ngăn kéo?",
+      "must_contain_any": ["Min-su", "Minsu", "민수"],
+      "expected_script_sample": "민수는"
+    },
+    {
+      "id": "zh_cn_leaf",
+      "language": "zh-cn",
+      "passage": "老贝尔曼在暴风雨的夜晚把最后一片常春藤叶画在了墙上，救了琼西的信念。",
+      "question": "Ai đã vẽ chiếc lá thường xuân cuối cùng lên tường?",
+      "must_contain_any": ["Behrman", "贝尔曼", "Bối Nhĩ Mạn"],
+      "expected_script_sample": "老贝尔曼"
+    },
+    {
+      "id": "zh_tw_lantern",
+      "language": "zh-tw",
+      "passage": "在寒冷的冬天裡，老畫家提著一盞舊燈籠走進巷子，為年輕女孩點亮希望。",
+      "question": "Ông họa sĩ già đã mang theo vật gì khi đi vào con hẻm?",
+      "must_contain_any": ["đèn lồng", "燈籠"],
+      "expected_script_sample": "燈籠"
+    }
+  ]
+}

@@ -2,11 +2,20 @@
 
 import hashlib
 import json
+import re
 import unicodedata
 import uuid
 from dataclasses import dataclass
 
 from app.services.parsers.base import Extraction, ExtractionError
+from app.services.source_language import script_profile
+
+_RUBY_ANNOT_RE = re.compile(r"\(([\u3040-\u30ff]+)\)")
+
+
+def strip_ruby_annotations(text: str) -> str:
+    """Non-destructive task-specific view removing inline furigana (e.g. 漢字(かんじ) -> 漢字) for NLP/RAG."""
+    return _RUBY_ANNOT_RE.sub("", text)
 
 VERSION = "d1-nfc-v1"
 
@@ -61,6 +70,13 @@ def build(book_id: str, source_hash: str, extracted: Extraction,
     text = "".join(parts)
     if not text.strip():
         raise ExtractionError("empty_document", "Document has no normalized text")
+    sp = script_profile(text[:4800])
+    is_cjk_dominant = (sp["kana"] + sp["hangul"] + sp["han"]) >= 100 and (
+        (sp["kana"] + sp["hangul"] + sp["han"]) > sp["latin"]
+    )
+    effective_unit_chars = min(max_unit_chars, 900) if is_cjk_dominant else max_unit_chars
+    effective_chunk_chars = 500 if is_cjk_dominant else 900
+    effective_overlap = 80 if is_cjk_dominant else 120
     chapters = []
     structure_aware = pipeline_version.startswith("d1-structure-")
     for block_index, block in enumerate(blocks):
@@ -122,13 +138,13 @@ def build(book_id: str, source_hash: str, extracted: Extraction,
         for range_start, range_end, locator, role, include in ranges:
             cursor = range_start
             while cursor < range_end:
-                stop = min(cursor + max_unit_chars, range_end)
+                stop = min(cursor + effective_unit_chars, range_end)
                 if stop < range_end:
-                    boundary = text.rfind("\n\n", cursor + max_unit_chars // 2, stop)
+                    boundary = text.rfind("\n\n", cursor + effective_unit_chars // 2, stop)
                     if boundary > cursor:
                         stop = boundary + 2
                     else:
-                        boundary = text.rfind(" ", cursor + max_unit_chars // 2, stop)
+                        boundary = text.rfind(" ", cursor + effective_unit_chars // 2, stop)
                         if boundary > cursor:
                             stop = boundary + 1
                 if stop <= cursor:
@@ -143,7 +159,7 @@ def build(book_id: str, source_hash: str, extracted: Extraction,
         for range_start, range_end, locator, role, include in ranges:
             cursor = range_start
             while cursor < range_end:
-                stop = min(cursor + 900, range_end)
+                stop = min(cursor + effective_chunk_chars, range_end)
                 if text[cursor:stop].strip():
                     ordinal = len(chunks) + 1
                     chunk_id = stable(book_id, version, "chunk", ordinal, cursor, sha(text[cursor:stop]))
@@ -154,7 +170,7 @@ def build(book_id: str, source_hash: str, extracted: Extraction,
                                      u["start"] < stop and u["end"] > cursor]})
                 if stop == range_end:
                     break
-                cursor = stop - 120
+                cursor = stop - effective_overlap
         del chapter["blocks"]
     if not chunks or not units:
         raise ExtractionError("incomplete_document", "Document has no translation or retrieval units")

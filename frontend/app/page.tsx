@@ -37,10 +37,10 @@ export default function Landing() {
           <div className="hero-copy hero-glass">
             <span className="hero-badge">Không gian đọc &amp; tri thức cho độc giả Việt</span>
             <h1 className="hero-title">
-              Đọc hiểu sách ngoại văn bằng Tiếng Việt, nhất quán từ chương đầu đến trang cuối.
+              Đọc điều bạn yêu, bằng ngôn ngữ bạn hiểu.
             </h1>
             <p className="hero-lead">
-              Tải sách lên, hệ thống tự động nhận diện ngôn ngữ gốc, dịch sang Tiếng Việt theo ngữ cảnh nhân vật và cho phép bạn hỏi đáp trực tiếp kèm trích dẫn kiểm chứng được.
+              Mỗi cuốn sách mở ra một thế giới mới. Folioryn giúp bạn bước vào thế giới ấy bằng tiếng Việt, thấu hiểu từng câu chuyện và khám phá những điều nằm giữa các dòng chữ.
             </p>
             <div className="hero-actions">
               <OpenWorkspaceButton className="button">
@@ -53,7 +53,7 @@ export default function Landing() {
                 <span>Mở không gian đọc</span>
               </OpenWorkspaceButton>
               <a className="button secondary" href="#workflow">
-                Xem cách hoạt động
+                Tìm hiểu thêm
               </a>
             </div>
             <p className="hero-meta">Hỗ trợ PDF, EPUB, TXT, DOCX · Tự động nhận diện ngôn ngữ</p>
