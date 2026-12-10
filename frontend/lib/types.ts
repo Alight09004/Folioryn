@@ -78,6 +78,9 @@ export type SearchHit = {
   book_id: string; filename: string; text: string; score: number;
   chapter_id: string | null; source_unit_ids: string[]; source_locator: Record<string, unknown> | null;
   source_start?: number | null; source_end?: number | null; canonical_version?: string | null;
+  excerpt?: string; evidence_text?: string;
+  evidence_start?: number | null; evidence_end?: number | null;
+  precision?: "span" | "sentence" | "page";
 };
 export type ChatAnswer = {
   answer: string; status: string; citations: SearchHit[];

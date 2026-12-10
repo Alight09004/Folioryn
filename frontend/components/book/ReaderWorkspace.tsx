@@ -88,6 +88,8 @@ export type CitationBanner = {
   chapter_id: string;
   unit_id: string;
   ordinal: number;
+  evidence_text?: string;
+  precision?: "span" | "sentence" | "page";
 };
 
 type ReaderWorkspaceProps = {
@@ -400,8 +402,14 @@ export default function ReaderWorkspace({
             {error && <p className="status error" role="alert">{error}</p>}
             {citation && (
               <aside className="panel" aria-label="Verified source passage">
-                <p className="eyebrow">Verified source passage</p>
-                <blockquote className="reading-text">{citation.text}</blockquote>
+                <p className="eyebrow">
+                  {citation.precision === "span" || citation.precision === "sentence"
+                    ? "Verified evidence span"
+                    : "Verified source passage"}
+                </p>
+                <blockquote className="reading-text">
+                  <mark className="chat-evidence-mark">{citation.evidence_text || citation.text}</mark>
+                </blockquote>
                 <p className="small muted" style={{ marginBottom: 0 }}>{sourceLocation(citation.locator)}</p>
               </aside>
             )}
@@ -432,7 +440,12 @@ export default function ReaderWorkspace({
                 className={`reader-pairs reader-font-${readerFontSize}`}
               >
                 {reader.units.map(unit => {
-                  const isHighlighted = Boolean(highlights[unit.unit_id]);
+                  const isCitedUnit = Boolean(
+                    citation &&
+                      (citation.unit_id === unit.unit_id ||
+                        (citation.evidence_text && unit.original.includes(citation.evidence_text))),
+                  );
+                  const isHighlighted = Boolean(highlights[unit.unit_id]) || isCitedUnit;
                   const isSelected = selectedUnitId === unit.unit_id;
                   const rawOrigParas = formatReaderParagraphs(unit.original);
                   const rawTransParas = unit.translated

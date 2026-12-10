@@ -160,3 +160,11 @@ export function citationLabel(hit: SearchHit, index: number): string {
   if (loc && typeof loc.page === "number") return `Trang ${loc.page}`;
   return `Nguồn ${index + 1}`;
 }
+
+export function citationDistinctLabel(hit: SearchHit, index: number, allHits: SearchHit[]): string {
+  const base = citationLabel(hit, index);
+  const sameCount = allHits.filter((item, idx) => citationLabel(item, idx) === base).length;
+  if (sameCount <= 1) return base;
+  const occurrence = allHits.slice(0, index + 1).filter((item, idx) => citationLabel(item, idx) === base).length;
+  return `${base} · Đoạn ${occurrence}`;
+}

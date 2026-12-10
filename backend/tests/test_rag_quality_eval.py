@@ -211,3 +211,118 @@ def test_unanswerable_question_fails_closed(monkeypatch):
     assert result["status"] == "insufficient_evidence"
     assert result["answer"] == REFUSAL
     assert result["citations"] == []
+
+
+def test_intent_classification_for_character_and_overview_paraphrases():
+    assert rag._classify_question_intent("Nhân vật chính là ai?") == "characters"
+    assert rag._classify_question_intent("Ai là nhân vật trung tâm?") == "characters"
+    assert rag._classify_question_intent("Cuốn sách kể về ai?") == "characters"
+    assert rag._classify_question_intent("Cuốn sách này đang nói về điều gì?") == "summary_or_theme"
+    assert rag._classify_question_intent("Tác phẩm này nói về cái gì?") == "summary_or_theme"
+    assert rag._classify_question_intent("Tóm tắt truyện này.") == "summary_or_theme"
+
+
+def test_evidence_span_extraction_and_ambiguous_offset_safety():
+    long_passage = (
+        "Il était une fois une petite fille de village. "
+        "Sa mère lui donna une galette et un petit pot de beurre. "
+        "Le Loup la trompa dans le bois et dévora le Petit Chaperon rouge à la fin. "
+        "Personne ne vint la secourir."
+    )
+    translated_passage = (
+        "Ngày xửa ngày xưa có một cô bé ở làng nọ. "
+        "Mẹ cô bé đưa cho cô một chiếc bánh galette và một hũ bơ nhỏ. "
+        "Con Sói đã lừa cô bé trong rừng và ăn thịt Cô bé quàng khăn đỏ ở cuối truyện. "
+        "Không một ai đến cứu cô bé cả."
+    )
+    ev = rag._extract_evidence_span(
+        long_passage,
+        answer="Sói đã lừa cô bé trong rừng và ăn thịt Cô bé quàng khăn đỏ ở cuối truyện [S1].",
+        question="Ai là kẻ lừa cô bé?",
+        prompt_text=translated_passage,
+        source_start=100,
+    )
+    assert ev["precision"] == "span"
+    assert "Le Loup la trompa" in ev["evidence_text"]
+    assert len(ev["excerpt"]) < len(long_passage)
+    assert ev["evidence_start"] == 100 + long_passage.index(ev["evidence_text"])
+    assert ev["evidence_end"] == ev["evidence_start"] + len(ev["evidence_text"])
+
+    repeated = "Le Loup frappa à la porte. Le Loup frappa à la porte. Elle ouvrit."
+    ev_ambig = rag._extract_evidence_span(
+        repeated,
+        answer="Con sói gõ cửa.",
+        question="Chuyện gì xảy ra?",
+        source_start=0,
+    )
+    assert ev_ambig["precision"] == "sentence"
+    assert ev_ambig["evidence_start"] is None
+    assert ev_ambig["evidence_end"] is None
+
+
+def test_citation_deduplication_and_cross_version_isolation(monkeypatch):
+    variant_perrault = [
+        {
+            "score": 0.92,
+            "book_id": "book-perrault",
+            "filename": "perrault.pdf",
+            "chapter": 1,
+            "chunk_index": 0,
+            "source_start": 0,
+            "source_end": 180,
+            "source_locator": {"page": 1},
+            "text": "Le Petit Chaperon rouge rencontra le Loup. Le Loup arriva chez la mère-grand et dévora le Petit Chaperon rouge.",
+        },
+        {
+            "score": 0.90,
+            "book_id": "book-perrault",
+            "filename": "perrault.pdf",
+            "chapter": 1,
+            "chunk_index": 0,
+            "source_start": 0,
+            "source_end": 180,
+            "source_locator": {"page": 1},
+            "text": "Le Petit Chaperon rouge rencontra le Loup. Le Loup arriva chez la mère-grand et dévora le Petit Chaperon rouge.",
+        },
+    ]
+    variant_grimm = [
+        {
+            "score": 0.92,
+            "book_id": "book-grimm",
+            "filename": "grimm.pdf",
+            "chapter": 1,
+            "chunk_index": 0,
+            "source_start": 0,
+            "source_end": 140,
+            "source_locator": {"page": 1},
+            "text": "Rotkäppchen wurde vom Wolf verschluckt, aber ein Jäger kam vorbei und rettete sie.",
+        }
+    ]
+
+    assert "Never import plot events, characters, or endings from external knowledge" in rag.SYSTEM_PROMPT
+
+    monkeypatch.setattr(rag, "search_book", lambda question, book_id, limit: variant_perrault if book_id == "book-perrault" else variant_grimm)
+    monkeypatch.setattr(
+        rag,
+        "generate_answer",
+        lambda question, context: AnswerDraft(
+            answer="Trong bản truyện này, không có người thợ săn nào đến cứu cô bé [S1] [S2].",
+            sufficient_evidence=True,
+            citation_ids=["S1", "S2"],
+        )
+        if "perrault.pdf" in context and "Jäger" not in context
+        else AnswerDraft(
+            answer="Một người thợ săn đã đi ngang qua và giải cứu cô bé [S1].",
+            sufficient_evidence=True,
+            citation_ids=["S1"],
+        ),
+    )
+
+    res_p = ask_book("Cô bé có được thợ săn cứu không?", "book-perrault")
+    assert res_p["status"] == "answered"
+    assert "không có người thợ săn" in res_p["answer"]
+    assert len(res_p["citations"]) == 1  # Deduplicated identical canonical span
+
+    res_g = ask_book("Cô bé có được thợ săn cứu không?", "book-grimm")
+    assert res_g["status"] == "answered"
+    assert "giải cứu cô bé" in res_g["answer"]

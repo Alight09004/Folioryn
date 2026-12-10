@@ -271,12 +271,22 @@ export default function BookWorkspace({ bookId }: { bookId: string }) {
       setChapterId(hit.chapter_id);
       setOffset(0);
     }
-    if (hit.canonical_version && typeof hit.source_start === "number" && typeof hit.source_end === "number") {
+    const spanStart = typeof hit.evidence_start === "number" ? hit.evidence_start : hit.source_start;
+    const spanEnd = typeof hit.evidence_end === "number" ? hit.evidence_end : hit.source_end;
+    if (hit.canonical_version && typeof spanStart === "number" && typeof spanEnd === "number") {
       try {
         const passage = await api<{ text: string; locator: Record<string, unknown> | null; chapter_id: string }>(
-          `/ingestion/books/${bookId}/source-span?canonical_version=${encodeURIComponent(hit.canonical_version)}&start=${hit.source_start}&end=${hit.source_end}`,
+          `/ingestion/books/${bookId}/source-span?canonical_version=${encodeURIComponent(hit.canonical_version)}&start=${spanStart}&end=${spanEnd}`,
         );
-        setCitation({ text: passage.text, locator: passage.locator, chapter_id: passage.chapter_id, unit_id: "", ordinal: 0 });
+        setCitation({
+          text: passage.text,
+          locator: passage.locator,
+          chapter_id: passage.chapter_id,
+          unit_id: hit.source_unit_ids?.[0] || "",
+          ordinal: 0,
+          evidence_text: hit.evidence_text || passage.text,
+          precision: hit.precision,
+        });
         setTab("read");
         window.scrollTo({ top: 0, behavior: "smooth" });
         return;
