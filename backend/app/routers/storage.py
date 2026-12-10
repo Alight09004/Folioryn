@@ -402,8 +402,13 @@ def upload_book_cover(
         raise HTTPException(status_code=400, detail="Chỉ hỗ trợ ảnh PNG, JPG hoặc WebP.")
     ext, mime = detected
     owner = owner_id(db)
-    key = f"users/{owner}/books/{book.id}/cover.{ext}" if owner else f"books/{book.id}/cover.{ext}"
-    upload_file(content=data, key=key, content_type=mime)
+    cover_id = uuid.uuid4().hex[:12]
+    key = (
+        f"users/{owner}/books/{book.id}/cover-{cover_id}.{ext}"
+        if owner
+        else f"books/{book.id}/cover-{cover_id}.{ext}"
+    )
+    upload_file(file_bytes=data, key=key, content_type=mime)
     old_key = book.cover_storage_key
     if old_key and old_key != key:
         try:

@@ -408,7 +408,7 @@ def test_book_cover_upload_get_delete_and_ownership(workspace, monkeypatch):
                          headers=MUTATION).json()["book"]["id"]
 
     covers: dict[str, bytes] = {}
-    monkeypatch.setattr(storage_router, "upload_file", lambda content, key, content_type=None: covers.__setitem__(key, content))
+    monkeypatch.setattr(storage_router, "upload_file", lambda file_bytes, key, content_type=None: covers.__setitem__(key, file_bytes))
     monkeypatch.setattr(storage_router, "download_file", lambda key: covers[key])
     monkeypatch.setattr(storage_router, "delete_file", lambda key: covers.pop(key, None))
 
