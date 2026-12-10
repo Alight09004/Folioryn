@@ -19,6 +19,7 @@ export type Book = {
   source_format: string | null; extraction_status: string | null;
   source_language: string | null;
   canonical_version?: string | null;
+  cover_url?: string | null;
   chapter_count: number; character_count: number; created_at: string;
   translation_progress?: number | null; translation_status?: string | null;
 };

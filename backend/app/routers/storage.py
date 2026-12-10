@@ -20,7 +20,7 @@ from app.core.database import get_db
 from app.models.book import Book
 from app.models.translation import TranslationJob
 from app.core.auth import owner_id, owned_book
-from app.services.storage import upload_file, delete_file
+from app.services.storage import upload_file, download_file, delete_file
 from app.services.retrieval import index_book, delete_book_vectors
 from app.services.book_processing import commit_changes, mark_book_failed, delete_book_records
 
@@ -77,12 +77,31 @@ def _book_out(
     if owner is not None:
         value.pop("storage_key", None)
         value.pop("normalized_storage_key", None)
+    cover_key = value.pop("cover_storage_key", None)
+    if cover_key:
+        version = int(book.updated_at.timestamp()) if book.updated_at else 1
+        value["cover_url"] = f"/api/storage/books/{book.id}/cover?v={version}"
+    else:
+        value["cover_url"] = None
     if translation_info is not None:
         value["translation_progress"], value["translation_status"] = translation_info
     else:
         value.setdefault("translation_progress", None)
         value.setdefault("translation_status", None)
     return value
+
+
+COVER_MAX_BYTES = 5 * 1024 * 1024
+
+
+def _detect_image_type(data: bytes) -> tuple[str, str] | None:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ("png", "image/png")
+    if data.startswith(b"\xff\xd8\xff"):
+        return ("jpg", "image/jpeg")
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ("webp", "image/webp")
+    return None
 
 
 # Upload and index a book
@@ -364,3 +383,73 @@ def delete_book(
         logger.warning("Vector cleanup failed for book %s: %s", book_id, type(exc).__name__)
 
     return Response(status_code=204)
+
+
+@router.post("/books/{book_id}/cover")
+def upload_book_cover(
+    book_id: str,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    book = owned_book(db, book_id)
+    data = file.file.read(COVER_MAX_BYTES + 1)
+    if not data:
+        raise HTTPException(status_code=400, detail="Ảnh bìa trống.")
+    if len(data) > COVER_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="Ảnh bìa vượt quá giới hạn 5 MB.")
+    detected = _detect_image_type(data)
+    if detected is None:
+        raise HTTPException(status_code=400, detail="Chỉ hỗ trợ ảnh PNG, JPG hoặc WebP.")
+    ext, mime = detected
+    owner = owner_id(db)
+    key = f"users/{owner}/books/{book.id}/cover.{ext}" if owner else f"books/{book.id}/cover.{ext}"
+    upload_file(content=data, key=key, content_type=mime)
+    old_key = book.cover_storage_key
+    if old_key and old_key != key:
+        try:
+            delete_file(old_key)
+        except Exception as exc:
+            logger.warning("Old cover cleanup failed for book %s: %s", book_id, type(exc).__name__)
+    book.cover_storage_key = key
+    commit_changes(db)
+    db.refresh(book)
+    progress_map = _translation_progress_map(db, [book.id])
+    return _book_out(book, owner, progress_map.get(book.id))
+
+
+@router.get("/books/{book_id}/cover")
+def get_book_cover(
+    book_id: str,
+    db: Session = Depends(get_db),
+):
+    book = owned_book(db, book_id)
+    if not book.cover_storage_key:
+        raise HTTPException(status_code=404, detail="Book cover not found")
+    data = download_file(book.cover_storage_key)
+    detected = _detect_image_type(data)
+    mime = detected[1] if detected else "application/octet-stream"
+    return Response(
+        content=data,
+        media_type=mime,
+        headers={"Cache-Control": "private, max-age=300"},
+    )
+
+
+@router.delete("/books/{book_id}/cover")
+def delete_book_cover(
+    book_id: str,
+    db: Session = Depends(get_db),
+):
+    book = owned_book(db, book_id)
+    owner = owner_id(db)
+    old_key = book.cover_storage_key
+    if old_key:
+        try:
+            delete_file(old_key)
+        except Exception as exc:
+            logger.warning("Cover delete failed for book %s: %s", book_id, type(exc).__name__)
+        book.cover_storage_key = None
+        commit_changes(db)
+        db.refresh(book)
+    progress_map = _translation_progress_map(db, [book.id])
+    return _book_out(book, owner, progress_map.get(book.id))

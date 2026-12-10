@@ -74,7 +74,7 @@ def delete_book_records(db: Session, book: Book) -> list[str]:
     conversation_ids = select(Conversation.id).where(Conversation.book_id == book_id)
 
     storage_keys: set[str] = set()
-    for key in (book.storage_key, book.normalized_storage_key):
+    for key in (book.storage_key, book.normalized_storage_key, getattr(book, "cover_storage_key", None)):
         if key:
             storage_keys.add(key)
     for norm_key, manifest_key in db.execute(
