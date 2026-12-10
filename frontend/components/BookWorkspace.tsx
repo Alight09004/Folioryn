@@ -297,8 +297,10 @@ export default function BookWorkspace({ bookId }: { bookId: string }) {
         window.scrollTo({ top: 0, behavior: "smooth" });
         return;
       } catch (reason) {
-        setError(reason instanceof Error ? reason.message : "Không mở được đoạn nguồn.");
-        return;
+        if (!hit.source_unit_ids?.[0]) {
+          setError(reason instanceof Error ? reason.message : "Không mở được đoạn nguồn.");
+          return;
+        }
       }
     }
     const unitId = hit.source_unit_ids?.[0];
