@@ -110,6 +110,9 @@ def detect_source_language(text: str, declared: str | None = None) -> LanguageRe
     if len(text.strip()) < min_total_chars:
         return LanguageResult("und", 0.0, "source_language_insufficient_text")
 
+    if overall_scripts["kana"] >= 15 and overall_scripts["hangul"] >= 15:
+        return LanguageResult("mul", 0.95, "source_language_mixed")
+
     width = min(1600, len(text))
     starts = [0] if len(text) <= width else [0, (len(text) - width) // 2, len(text) - width]
     samples = [" ".join(text[start:start + width].split()) for start in starts]
@@ -123,6 +126,9 @@ def detect_source_language(text: str, declared: str | None = None) -> LanguageRe
         has_viet_unique = any(ch in _VIETNAMESE_ONLY_CHARS for ch in sample)
 
         # 1. Deterministic script signals prevent langdetect from confusing Kana/Hangul/Han+Pinyin with Vietnamese.
+        if sp["kana"] >= 15 and sp["hangul"] >= 15:
+            predictions.append(("mul", 0.95))
+            continue
         if sp["kana"] >= 3:
             predictions.append(("ja", 0.99))
             continue
