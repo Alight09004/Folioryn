@@ -1521,3 +1521,31 @@ h3 { font-size: 1rem; line-height: 1.4; font-weight: 600; }
 .tour-dot.is-active { width: 18px; background: var(--primary); }
 .tour-actions { display: flex; align-items: center; gap: 8px; }
 .chat-evidence-mark { background: #fef08a; color: #221a14; padding: 1px 4px; border-radius: 3px; }
+.lib-recent-row { position: relative; display: flex; align-items: center; gap: 2px; border-radius: var(--radius); }
+.lib-recent-row .lib-recent-link { flex: 1; min-width: 0; }
+.lib-recent-more {
+  flex-shrink: 0; width: 26px; height: 26px; border: 0; border-radius: var(--radius-sm);
+  background: transparent; color: var(--secondary-text); font-size: 13px; line-height: 1;
+  display: inline-flex; align-items: center; justify-content: center;
+  opacity: 0; transition: opacity 120ms ease, background 120ms ease, color 120ms ease;
+}
+.lib-recent-row:hover .lib-recent-more,
+.lib-recent-row:focus-within .lib-recent-more,
+.lib-recent-more[aria-expanded="true"] { opacity: 1; }
+.lib-recent-more:hover { background: var(--surface-elevated); color: var(--on-surface); }
+.lib-conv-menu {
+  position: absolute; right: 0; top: calc(100% + 4px); z-index: 40; min-width: 132px;
+  background: var(--surface-card); border: 1px solid var(--border); border-radius: var(--radius-md);
+  box-shadow: 0 10px 26px rgba(34, 26, 20, 0.14); padding: 4px; display: flex; flex-direction: column; gap: 2px;
+}
+.lib-conv-edit-form { display: flex; align-items: center; gap: 4px; width: 100%; padding: 2px 0; }
+.lib-conv-edit-input {
+  flex: 1; min-width: 0; padding: 4px 8px; font-size: 13px; border: 1px solid var(--primary);
+  border-radius: var(--radius-sm); background: var(--surface-card); color: var(--on-surface);
+}
+.lib-conv-edit-btn {
+  border: 1px solid var(--border); background: var(--surface-card); color: var(--on-surface-variant);
+  border-radius: var(--radius-sm); width: 24px; height: 24px; font-size: 12px; flex-shrink: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.lib-conv-edit-btn:hover { background: var(--surface-elevated); color: var(--on-surface); }

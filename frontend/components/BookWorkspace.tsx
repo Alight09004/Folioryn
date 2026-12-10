@@ -373,6 +373,14 @@ export default function BookWorkspace({ bookId }: { bookId: string }) {
           onSearchWorkspace={() => setTab("search")}
           onSelectTab={next => { setFocusMode(false); setTab(next); }}
           onSelectConversation={id => { setFocusMode(false); setConversationId(id); setTab("chat"); }}
+          onRenameConversation={(id, title) => setConversations(cur => cur.map(c => (c.id === id ? { ...c, title } : c)))}
+          onDeleteConversation={id => {
+            setConversations(cur => cur.filter(c => c.id !== id));
+            if (conversationId === id) {
+              setConversationId("");
+              setMessages([]);
+            }
+          }}
           onLogout={() => void logout()}
           translationProgress={translationProgress}
           translationStatus={translationStatus}

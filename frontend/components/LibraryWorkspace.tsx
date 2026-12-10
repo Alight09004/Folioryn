@@ -386,6 +386,8 @@ export default function LibraryWorkspace() {
         profile={profile}
         books={books}
         conversations={conversations}
+        onRenameConversation={(id, title) => setConversations(cur => cur.map(c => (c.id === id ? { ...c, title } : c)))}
+        onDeleteConversation={id => setConversations(cur => cur.filter(c => c.id !== id))}
         onNewChat={() => router.push(activeBook ? `/books/${activeBook.id}?tab=chat` : "/library#upload")}
         onUpload={focusUpload}
         onSearchWorkspace={focusSearch}

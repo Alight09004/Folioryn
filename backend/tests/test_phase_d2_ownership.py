@@ -446,3 +446,25 @@ def test_book_cover_upload_get_delete_and_ownership(workspace, monkeypatch):
     assert removed.status_code == 200
     assert removed.json()["cover_url"] is None
     assert alice.get(f"/storage/books/{book_id}/cover").status_code == 404
+
+
+def test_conversation_rename_and_delete_ownership(workspace):
+    alice, bob, _, _ = workspace
+    book_id = alice.post("/storage/upload", files={"file": ("conv.txt", b"Chapter 1\nHi.")},
+                         headers=MUTATION).json()["book"]["id"]
+    conv_id = alice.post("/chat/conversations", json={"book_id": book_id, "title": "Initial"},
+                         headers=MUTATION).json()["id"]
+
+    assert bob.patch(f"/chat/conversations/{conv_id}", json={"title": "Hacked"}, headers=MUTATION).status_code == 404
+    assert bob.delete(f"/chat/conversations/{conv_id}", headers=MUTATION).status_code == 404
+
+    assert alice.patch(f"/chat/conversations/{conv_id}", json={"title": "   "}, headers=MUTATION).status_code == 422
+    renamed = alice.patch(f"/chat/conversations/{conv_id}", json={"title": "Renamed Chat"}, headers=MUTATION)
+    assert renamed.status_code == 200
+    assert renamed.json()["title"] == "Renamed Chat"
+
+    listed = alice.get(f"/chat/conversations?book_id={book_id}").json()
+    assert [c["title"] for c in listed] == ["Renamed Chat"]
+
+    assert alice.delete(f"/chat/conversations/{conv_id}", headers=MUTATION).status_code == 204
+    assert alice.get(f"/chat/conversations?book_id={book_id}").json() == []

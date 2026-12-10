@@ -24,6 +24,8 @@ type WorkspaceSidebarProps = {
   onSearchWorkspace?: () => void;
   onSelectTab?: (tab: BookTab) => void;
   onSelectConversation?: (conversationId: string) => void;
+  onRenameConversation?: (conversationId: string, title: string) => void;
+  onDeleteConversation?: (conversationId: string) => void;
   onLogout: () => void;
   translationProgress?: number | null;
   translationStatus?: string | null;
@@ -55,6 +57,8 @@ export default function WorkspaceSidebar({
   onSearchWorkspace,
   onSelectTab,
   onSelectConversation,
+  onRenameConversation,
+  onDeleteConversation,
   onLogout,
   translationProgress,
   translationStatus,
@@ -62,6 +66,11 @@ export default function WorkspaceSidebar({
   const router = useRouter();
   const [collapsed, setCollapsed] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [convList, setConvList] = useState<ConversationItem[]>(conversations);
+  const [convMenuId, setConvMenuId] = useState<string | null>(null);
+  const [editingConvId, setEditingConvId] = useState<string | null>(null);
+  const [editingConvTitle, setEditingConvTitle] = useState("");
+  const [convBusy, setConvBusy] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState("");
   const [passageHits, setPassageHits] = useState<SearchHit[]>([]);
@@ -69,6 +78,53 @@ export default function WorkspaceSidebar({
   const [activeCmdIdx, setActiveCmdIdx] = useState(0);
   const footRef = useRef<HTMLDivElement | null>(null);
   const paletteInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setConvList(conversations);
+  }, [conversations]);
+
+  useEffect(() => {
+    if (!convMenuId) return;
+    function onDocClick() {
+      setConvMenuId(null);
+    }
+    window.addEventListener("click", onDocClick);
+    return () => window.removeEventListener("click", onDocClick);
+  }, [convMenuId]);
+
+  async function saveConversationTitle(id: string) {
+    const clean = editingConvTitle.trim();
+    if (!clean || convBusy) return;
+    setConvBusy(true);
+    try {
+      const updated = await api<ConversationItem>(`/chat/conversations/${id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ title: clean }),
+      });
+      setConvList(cur => cur.map(c => (c.id === id ? { ...c, title: updated.title } : c)));
+      onRenameConversation?.(id, updated.title);
+      setEditingConvId(null);
+    } catch {
+      // Keep editor open if request fails.
+    } finally {
+      setConvBusy(false);
+    }
+  }
+
+  async function removeConversation(id: string) {
+    if (convBusy) return;
+    setConvBusy(true);
+    try {
+      await api<void>(`/chat/conversations/${id}`, { method: "DELETE" });
+      setConvList(cur => cur.filter(c => c.id !== id));
+      onDeleteConversation?.(id);
+      setConvMenuId(null);
+    } catch {
+      // Keep item if delete fails.
+    } finally {
+      setConvBusy(false);
+    }
+  }
 
   useEffect(() => {
     function onGlobalKeyDown(event: KeyboardEvent) {
@@ -419,29 +475,100 @@ export default function WorkspaceSidebar({
 
           <div className="lib-sidebar-section lib-sidebar-label">
             <span className="lib-sidebar-heading">Hội thoại gần đây</span>
-            {conversations.length === 0 ? (
+            {convList.length === 0 ? (
               <span className="lib-sidebar-empty">Chưa có hội thoại</span>
             ) : (
-              conversations.map(item =>
-                onSelectConversation ? (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => onSelectConversation(item.id)}
-                    className={`lib-recent-link lib-recent-btn${activeConversationId === item.id ? " is-current" : ""}`}
-                  >
-                    <span className="lib-recent-title">{item.title}</span>
-                  </button>
-                ) : (
-                  <Link
-                    key={item.id}
-                    href={bookTabHref("chat")}
-                    className={`lib-recent-link${activeConversationId === item.id ? " is-current" : ""}`}
-                  >
-                    <span className="lib-recent-title">{item.title}</span>
-                  </Link>
-                ),
-              )
+              convList.map(item => (
+                <div
+                  key={item.id}
+                  className={`lib-recent-row${activeConversationId === item.id ? " is-current" : ""}`}
+                >
+                  {editingConvId === item.id ? (
+                    <form
+                      className="lib-conv-edit-form"
+                      onSubmit={event => {
+                        event.preventDefault();
+                        void saveConversationTitle(item.id);
+                      }}
+                    >
+                      <input
+                        type="text"
+                        value={editingConvTitle}
+                        onChange={e => setEditingConvTitle(e.target.value)}
+                        onKeyDown={e => {
+                          if (e.key === "Escape") setEditingConvId(null);
+                        }}
+                        aria-label="Tên hội thoại mới"
+                        className="lib-conv-edit-input"
+                        autoFocus
+                        maxLength={255}
+                      />
+                      <button type="submit" className="lib-conv-edit-btn" disabled={convBusy || !editingConvTitle.trim()} title="Lưu">
+                        ✓
+                      </button>
+                      <button type="button" className="lib-conv-edit-btn" onClick={() => setEditingConvId(null)} title="Hủy">
+                        ✕
+                      </button>
+                    </form>
+                  ) : (
+                    <>
+                      {onSelectConversation ? (
+                        <button
+                          type="button"
+                          onClick={() => onSelectConversation(item.id)}
+                          className={`lib-recent-link lib-recent-btn${activeConversationId === item.id ? " is-current" : ""}`}
+                        >
+                          <span className="lib-recent-title">{item.title}</span>
+                        </button>
+                      ) : (
+                        <Link
+                          href={bookTabHref("chat")}
+                          className={`lib-recent-link${activeConversationId === item.id ? " is-current" : ""}`}
+                        >
+                          <span className="lib-recent-title">{item.title}</span>
+                        </Link>
+                      )}
+                      <button
+                        type="button"
+                        aria-label={`Thao tác cho ${item.title}`}
+                        aria-expanded={convMenuId === item.id}
+                        className="lib-recent-more"
+                        onClick={event => {
+                          event.stopPropagation();
+                          setConvMenuId(convMenuId === item.id ? null : item.id);
+                        }}
+                      >
+                        ···
+                      </button>
+                      {convMenuId === item.id && (
+                        <div className="lib-conv-menu" role="menu" onClick={e => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="lib-card-menu-item"
+                            onClick={() => {
+                              setConvMenuId(null);
+                              setEditingConvId(item.id);
+                              setEditingConvTitle(item.title);
+                            }}
+                          >
+                            Sửa tên
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="lib-card-menu-item is-danger"
+                            disabled={convBusy}
+                            onClick={() => void removeConversation(item.id)}
+                          >
+                            Xóa
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              ))
             )}
           </div>
         </nav>
