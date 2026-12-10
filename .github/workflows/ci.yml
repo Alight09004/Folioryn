@@ -28,6 +28,7 @@ jobs:
           test "$HEAD_COUNT" -eq 1
       - name: Run deterministic backend & AI eval tests
         env:
+          DATABASE_URL: "sqlite:///./test_ci.db"
           HF_HUB_OFFLINE: "1"
         run: |
           python -m pytest tests/test_rag.py tests/test_rag_quality_eval.py tests/test_translation_eval.py tests/test_gemini.py tests/test_phase_d1_parsers.py tests/test_phase_d2_ownership.py tests/test_d3_security_and_readiness.py -v
