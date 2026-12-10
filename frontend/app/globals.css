@@ -1506,7 +1506,7 @@ h3 { font-size: 1rem; line-height: 1.4; font-weight: 600; }
 .tour-card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .tour-eyebrow { font-size: 12px; font-weight: 600; color: var(--primary); letter-spacing: 0.02em; }
 .tour-title { font-size: 18px; line-height: 24px; margin: 0; font-weight: 600; }
-.tour-desc { font-size: 14px; line-height: 22px; color: var(--on-surface-variant); margin: 0; }
+.tour-desc { font-size: 14px; line-height: 22px; color: var(--on-surface-variant); margin: 0; white-space: pre-line; }
 .tour-tip {
   margin: 2px 0 0; padding: 10px 12px; border-radius: var(--radius);
   background: var(--surface-elevated); border: 1px solid var(--border);

@@ -405,7 +405,7 @@ export default function LibraryWorkspace() {
           </div>
           <div data-tour="topbar-actions" style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <button type="button" onClick={openTourManual} className="button quiet compact">
-              Hướng dẫn
+              Hướng dẫn sử dụng Folioryn
             </button>
             <button type="button" onClick={focusUpload} className="button">
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">

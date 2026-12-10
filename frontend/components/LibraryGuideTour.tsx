@@ -15,35 +15,36 @@ const TOUR_STEPS: TourStep[] = [
   {
     id: "welcome",
     eyebrow: "Chào mừng đến với Folioryn",
-    title: "Không gian đọc & dịch sách riêng tư",
+    title: "Quy trình đọc & dịch sách riêng tư",
     description:
-      "Mỗi tài khoản mới bắt đầu với thư viện hoàn toàn trống và riêng tư. Chỉ mất vài giây để tải lên cuốn sách của bạn, dịch sang tiếng Việt nhất quán và hỏi đáp AI có trích dẫn trang.",
-    tip: "Mẹo: Bạn có thể mở lại hướng dẫn này bất kỳ lúc nào qua nút “Hướng dẫn” ở góc trên.",
+      "Tài khoản mới bắt đầu với thư viện trống. Quy trình chuẩn gồm 4 bước: Tải sách lên → Chờ xử lý 100% → Theo dõi dịch & Bộ nhớ sách ở thanh bên → Đọc song ngữ và Hỏi AI có trích dẫn.",
+    tip: "Mẹo: Bạn có thể mở lại hướng dẫn này bất kỳ lúc nào qua nút “Hướng dẫn sử dụng Folioryn” ở góc trên.",
   },
   {
     id: "upload",
     target: '[data-tour="upload-zone"]',
-    eyebrow: "Bước 1 · Thêm sách",
-    title: "Tải lên sách TXT, EPUB, PDF hoặc DOCX",
+    eyebrow: "Bước 1 · Tải sách lên",
+    title: "Chọn tệp TXT, EPUB, PDF hoặc DOCX (≤ 25 MB)",
     description:
-      "Chọn tệp sách từ máy (tối đa 25 MB). Hệ thống sẽ tự động tách chương, nhận diện ngôn ngữ nguồn (Anh, Pháp, Nhật, Hàn, Trung...) và chạy OCR cục bộ nếu là PDF scan.",
-    tip: "Sau khi xử lý đạt 100%, bạn có thể mở đọc hoặc dịch sang tiếng Việt ngay.",
+      "Sau khi chọn tệp và bấm “Tải lên”, hệ thống tự động tách chương, nhận diện ngôn ngữ nguồn và chạy OCR nếu là PDF scan. Khi thẻ sách báo “Sẵn sàng 100%”, sách sẽ xuất hiện trong mục “Mở gần đây” ở thanh bên.",
+    tip: "Tiếp theo, hãy bấm vào tên sách trên kệ hoặc trong “Mở gần đây” để mở thanh công cụ bên trái.",
   },
   {
     id: "sidebar",
     target: '[data-tour="sidebar"]',
-    eyebrow: "Bước 2 · Điều hướng",
-    title: "Thanh công cụ đọc, dịch & Hỏi AI",
+    eyebrow: "Bước 2 · Sau khi tải lên, vào mục nào trên Sidebar?",
+    title: "5 không gian trong mục “Sách đang mở”",
     description:
-      "Dùng “Tìm kiếm nhanh (⌘K)” để nhảy tới bất kỳ sách hoặc mục nào. Khi mở một cuốn sách, bạn sẽ thấy đủ 5 không gian: Đọc sách song ngữ, Dịch thuật, Bộ nhớ sách, Tìm trong sách và Hỏi AI.",
+      "• Dịch thuật: Xem tiến trình dịch tự động sang tiếng Việt theo từng chương.\n• Bộ nhớ sách: Duyệt tên nhân vật, xưng hô và thuật ngữ khóa.\n• Đọc sách: Đọc song ngữ đối chiếu, tô sáng & gạch chân.\n• Tìm trong sách & Hỏi AI: Tra cứu đoạn gốc và hỏi AI kèm trích dẫn trang.",
+    tip: "Dùng “Tìm kiếm nhanh (⌘K)” ở đầu thanh bên để chuyển nhanh giữa các sách và mục.",
   },
   {
     id: "library",
     target: '[data-tour="topbar-actions"]',
     eyebrow: "Bước 3 · Quản lý kệ sách",
-    title: "Tùy chỉnh thông tin & ảnh bìa sách",
+    title: "Sửa thông tin, ảnh bìa & cài đặt cá nhân",
     description:
-      "Ở mỗi thẻ sách trên kệ, bấm biểu tượng ba chấm (…) để sửa tên sách, tác giả, tải lên ảnh bìa riêng hoặc xóa sách khi cần. Tài khoản và tùy chọn đọc mặc định nằm ở menu avatar cuối thanh bên.",
+      "Ở mỗi thẻ sách trên kệ, bấm nút ba chấm (…) để sửa tên sách, tác giả, tải ảnh bìa riêng hoặc xóa sách. Bấm vào avatar ở góc dưới cùng thanh bên để mở “Cài đặt” mặc định hoặc “Đăng xuất”.",
   },
 ];
 
