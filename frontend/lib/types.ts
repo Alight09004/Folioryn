@@ -85,4 +85,5 @@ export type SearchHit = {
 };
 export type ChatAnswer = {
   answer: string; status: string; citations: SearchHit[];
+  grounding_level?: "verified" | "partial" | "insufficient";
 };

@@ -326,3 +326,63 @@ def test_citation_deduplication_and_cross_version_isolation(monkeypatch):
     res_g = ask_book("Cô bé có được thợ săn cứu không?", "book-grimm")
     assert res_g["status"] == "answered"
     assert "giải cứu cô bé" in res_g["answer"]
+
+
+def test_adaptive_routing_opening_ending_chapter_and_token_budget():
+    from app.services.rag_routing import (
+        can_use_short_book_path,
+        classify_question_intent,
+        estimate_tokens,
+        extract_chapter_ordinal,
+        model_context_budget,
+    )
+
+    assert classify_question_intent("Tóm tắt phần mở đầu") == "opening"
+    assert classify_question_intent("Kết thúc của truyện như thế nào?") == "ending"
+    assert classify_question_intent("Tóm tắt chương 2") == "chapter_summary"
+    assert extract_chapter_ordinal("Tóm tắt chương 2") == 2
+    assert estimate_tokens("吾輩は猫である。") > estimate_tokens("Hello.")
+    assert model_context_budget("ollama") >= 4000
+    assert can_use_short_book_path(3000, 5000) is True
+    assert can_use_short_book_path(12000, 5000) is False
+
+
+def test_bm25_lexical_retrieval_and_rrf_fusion():
+    from app.services.lexical_retrieval import bm25_rank_passages, rrf_fuse
+
+    passages = [
+        {"book_id": "b1", "chapter": 1, "source_start": 0, "source_end": 80, "source_unit_ids": ["u1"], "search_text": "Il était une fois une petite fille appelée le Petit Chaperon rouge."},
+        {"book_id": "b1", "chapter": 1, "source_start": 80, "source_end": 180, "source_unit_ids": ["u2"], "search_text": "Le Loup la trompa dans la forêt et dévora la grand-mère."},
+    ]
+    lex = bm25_rank_passages("Loup forêt", passages)
+    assert lex and lex[0]["source_unit_ids"] == ["u2"]
+    fused = rrf_fuse([passages[0], passages[1]], lex, limit=2)
+    assert len(fused) == 2
+
+
+def test_pdf_soft_linebreak_normalization_rejects_one_word_fragments():
+    broken_pdf = (
+        "Il était une fois une petite fille de village.\n"
+        "Un jour, sa mère lui dit d'apporter une galette et un petit pot de beurre que ma mère vous\n"
+        "envoie.\n"
+        "après,"
+    )
+    ev = rag._extract_evidence_span(
+        broken_pdf,
+        answer="Mẹ cô bé bảo mang bánh và bơ cho bà ngoại [S1].",
+        question="Mẹ cô bé dặn gì?",
+        source_start=0,
+    )
+    assert ev["evidence_text"] != "envoie."
+    assert ev["evidence_text"] != "après,"
+    assert len(ev["evidence_text"].split()) >= 4
+
+
+def test_benchmark_v2_dataset_has_48_annotated_cases():
+    import json
+    from pathlib import Path
+
+    data = json.loads((Path(__file__).resolve().parent / "eval_datasets" / "rag_benchmark_v2.json").read_text(encoding="utf-8"))
+    assert len(data["cases"]) >= 48
+    categories = {c["category"] for c in data["cases"]}
+    assert {"whole_book_summary", "opening_summary", "ending", "character_identification", "cross_version_contamination", "abstention"}.issubset(categories)

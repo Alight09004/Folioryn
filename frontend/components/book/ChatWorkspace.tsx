@@ -188,12 +188,22 @@ export default function ChatWorkspace({
                     const isIncomplete = message.status === "incomplete_generation";
                     const isInsufficient = message.status === "insufficient_evidence";
                     const hasCitations = Boolean(message.citations && message.citations.length > 0);
-                    const isVerified = !isIncomplete && !isInsufficient && hasCitations;
+                    const hasSpanEvidence = Boolean(
+                      message.citations?.every(c => c.precision === "span" || c.precision === "sentence" || !c.precision),
+                    );
+                    const isPartial =
+                      !isIncomplete &&
+                      !isInsufficient &&
+                      hasCitations &&
+                      (message.grounding_level === "partial" || !hasSpanEvidence);
+                    const isVerified = !isIncomplete && !isInsufficient && hasCitations && !isPartial;
                     const badgeLabel = isIncomplete
                       ? "Chưa hoàn chỉnh"
                       : isVerified
                         ? "Grounded"
-                        : "Chưa đủ căn cứ";
+                        : isPartial
+                          ? "Grounded · Theo trang"
+                          : "Chưa đủ căn cứ";
                     return (
                     <article className="chat-msg-assistant" key={message.id || index}>
                       <div className="chat-assistant-head">

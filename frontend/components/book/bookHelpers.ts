@@ -8,6 +8,7 @@ export type ChatMessage = {
   content: string;
   citations?: SearchHit[];
   status?: string;
+  grounding_level?: "verified" | "partial" | "insufficient";
 };
 
 export const sourceLocation = (locator: Record<string, unknown> | null | undefined): string => {

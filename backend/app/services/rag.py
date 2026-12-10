@@ -8,6 +8,14 @@ from ollama import Client as OllamaClient, ResponseError as OllamaResponseError
 from pydantic import BaseModel, Field, ValidationError
 
 from app.services.retrieval import search_book
+from app.services.rag_routing import (
+    can_use_short_book_path,
+    classify_question_intent,
+    estimate_tokens,
+    extract_chapter_ordinal,
+    model_context_budget,
+)
+from app.services.lexical_retrieval import bm25_rank_passages, rrf_fuse
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 load_dotenv(BACKEND_DIR / ".env")
@@ -92,40 +100,34 @@ def clean_excerpt_text(text: str) -> str:
 
 
 def _classify_question_intent(question: str) -> str:
-    q = question.lower()
-    if any(k in q for k in ("nhân vật", "characters", "who is", "who are", "những ai", "kể về ai")):
-        return "characters"
-    if any(
-        k in q
-        for k in (
-            "tóm tắt",
-            "summary",
-            "summarize",
-            "ý nghĩa",
-            "nghĩa là gì",
-            "biểu tượng",
-            "chủ đề",
-            "thông điệp",
-            "theme",
-            "meaning",
-            "nói về cái gì",
-            "nói về điều gì",
-            "nội dung chính",
-            "kể về gì",
-            "kết thúc",
-            "kết cục",
-            "cuối truyện",
-            "ending",
-            "what is this book about",
-        )
-    ):
-        return "summary_or_theme"
-    if any(k in q for k in ("nếu ", "liệu ", "giả sử", "what if")):
-        return "counterfactual"
-    return "factual"
+    return classify_question_intent(question)
 
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?。！？])\s+|\n+")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+_SOFT_TERMINAL_RE = re.compile(r"[.!?。！？…\"'”’:\]]\s*$")
+
+
+def _normalize_pdf_linebreaks(text: str) -> str:
+    """Merge soft PDF line wraps into continuous sentences without rewriting stored source."""
+    lines = (text or "").replace("\r\n", "\n").split("\n")
+    merged: list[str] = []
+    for raw_line in lines:
+        line = re.sub(r"[ \t]{2,}", " ", raw_line).strip()
+        if not line:
+            if merged and merged[-1] != "":
+                merged.append("")
+            continue
+        if not merged or merged[-1] == "":
+            merged.append(line)
+        elif not _SOFT_TERMINAL_RE.search(merged[-1]):
+            if merged[-1].endswith("-"):
+                merged[-1] = f"{merged[-1][:-1]}{line}"
+            else:
+                merged[-1] = f"{merged[-1]} {line}"
+        else:
+            merged.append(line)
+    return "\n".join(merged).strip()
 
 
 def _split_sentences(text: str) -> list[str]:
@@ -135,6 +137,17 @@ def _split_sentences(text: str) -> list[str]:
 
 def _word_tokens(text: str) -> set[str]:
     return {tok.lower() for tok in re.findall(r"[A-Za-zÀ-ỹ0-9]{2,}", text or "")}
+
+
+def _is_meaningful_evidence(text: str) -> bool:
+    clean = (text or "").strip()
+    if not clean:
+        return False
+    cjk_count = len(_CJK_RE.findall(clean))
+    if cjk_count >= 10:
+        return True
+    words = re.findall(r"[A-Za-zÀ-ỹ0-9]+", clean)
+    return len(words) >= 4 and len(clean) >= 22
 
 
 def _extract_evidence_span(
@@ -155,16 +168,26 @@ def _extract_evidence_span(
             "precision": "page",
         }
 
-    orig_sentences = _split_sentences(cleaned)
+    normalized = _normalize_pdf_linebreaks(cleaned)
+    orig_sentences = _split_sentences(normalized)
     if len(orig_sentences) <= 2:
-        evidence = cleaned
-        excerpt = cleaned
-        if source_start is not None and len(cleaned) <= 360:
+        evidence = normalized
+        excerpt = normalized
+        if not _is_meaningful_evidence(evidence):
+            return {
+                "excerpt": normalized[:320].strip(),
+                "evidence_text": "",
+                "evidence_start": None,
+                "evidence_end": None,
+                "precision": "page",
+            }
+        first_pos = cleaned.find(evidence)
+        if first_pos >= 0 and source_start is not None and len(cleaned) <= 400 and cleaned.find(evidence, first_pos + 1) == -1:
             return {
                 "excerpt": excerpt,
                 "evidence_text": evidence,
-                "evidence_start": source_start,
-                "evidence_end": source_start + len(cleaned),
+                "evidence_start": source_start + first_pos,
+                "evidence_end": source_start + first_pos + len(evidence),
                 "precision": "span",
             }
         return {
@@ -176,11 +199,13 @@ def _extract_evidence_span(
         }
 
     query_tokens = _word_tokens(answer) | _word_tokens(question)
-    trans_sentences = _split_sentences(prompt_text) if prompt_text and prompt_text != cleaned else []
+    trans_sentences = _split_sentences(_normalize_pdf_linebreaks(prompt_text)) if prompt_text and prompt_text != cleaned else []
 
     best_idx = 0
     best_score = -1.0
     for idx, sent in enumerate(orig_sentences):
+        if not _is_meaningful_evidence(sent):
+            continue
         sent_tokens = _word_tokens(sent)
         score = float(len(sent_tokens & query_tokens))
         if trans_sentences:
@@ -192,11 +217,27 @@ def _extract_evidence_span(
             best_idx = idx
 
     evidence_text = orig_sentences[best_idx]
+    if not _is_meaningful_evidence(evidence_text):
+        # Expand to adjacent sentence if the best candidate is still too short.
+        if best_idx + 1 < len(orig_sentences):
+            evidence_text = f"{evidence_text} {orig_sentences[best_idx + 1]}".strip()
+        elif best_idx > 0:
+            evidence_text = f"{orig_sentences[best_idx - 1]} {evidence_text}".strip()
+
     start_idx = max(0, best_idx - 1)
     end_idx = min(len(orig_sentences), best_idx + 2)
     excerpt = " ".join(orig_sentences[start_idx:end_idx]).strip()
     if len(excerpt) > 480 and start_idx < best_idx:
         excerpt = " ".join(orig_sentences[best_idx:end_idx]).strip()
+
+    if not _is_meaningful_evidence(evidence_text):
+        return {
+            "excerpt": excerpt or normalized[:320].strip(),
+            "evidence_text": "",
+            "evidence_start": None,
+            "evidence_end": None,
+            "precision": "page",
+        }
 
     # Only report exact character offsets when evidence_text occurs unambiguously once in cleaned.
     first_pos = cleaned.find(evidence_text)
@@ -395,8 +436,71 @@ def generate_answer(question: str, context: str) -> AnswerDraft:
     return generate_answer_ollama(question, context)
 
 
+def _load_book_units_for_rag(db, book_id: str, canonical_version: str | None = None) -> list[dict]:
+    """Load ordered SourceUnits for short-book, positional scoping, lexical BM25, and neighbor recovery."""
+    if db is None or not hasattr(db, "scalars"):
+        return []
+    from sqlalchemy import select
+    from app.models import Book, Chapter, SourceUnit
+    from app.services.citation_provenance import locator_for_span
+    from app.services.source_access import chapter_text
+
+    book = db.get(Book, book_id)
+    if book is None:
+        return []
+    chapters = db.scalars(
+        select(Chapter).where(Chapter.book_id == book_id).order_by(Chapter.ordinal.asc())
+    ).all()
+    if not chapters:
+        return []
+
+    chapter_texts: dict[str, str] = {}
+    for ch in chapters:
+        try:
+            chapter_texts[ch.id] = chapter_text(book, ch)
+        except Exception:
+            chapter_texts[ch.id] = ""
+
+    units = db.scalars(
+        select(SourceUnit)
+        .join(Chapter, SourceUnit.chapter_id == Chapter.id)
+        .where(Chapter.book_id == book_id)
+        .order_by(Chapter.ordinal.asc(), SourceUnit.ordinal.asc())
+    ).all()
+    ch_map = {ch.id: ch for ch in chapters}
+    items: list[dict] = []
+    for idx, unit in enumerate(units):
+        ch = ch_map.get(unit.chapter_id)
+        if ch is None:
+            continue
+        ch_str = chapter_texts.get(ch.id, "")
+        rel_start = max(0, unit.source_start - ch.source_start)
+        rel_end = max(rel_start, unit.source_end - ch.source_start)
+        unit_orig = ch_str[rel_start:rel_end].strip() if ch_str else ""
+        if not unit_orig:
+            continue
+        loc = locator_for_span(db, book_id, canonical_version or book.canonical_version, unit.source_start, unit.source_end, None)
+        items.append(
+            {
+                "score": 1.0,
+                "book_id": book_id,
+                "filename": book.filename,
+                "chapter": ch.ordinal,
+                "chunk_index": idx,
+                "text": unit_orig,
+                "chapter_id": ch.id,
+                "source_start": unit.source_start,
+                "source_end": unit.source_end,
+                "source_unit_ids": [unit.id],
+                "canonical_version": canonical_version or book.canonical_version,
+                "source_locator": loc,
+            }
+        )
+    return items
+
+
 def _load_translated_unit_texts(db, unit_ids: list[str], target_language: str = "Vietnamese") -> dict[str, str]:
-    if db is None or not unit_ids:
+    if db is None or not hasattr(db, "scalars") or not unit_ids:
         return {}
     from sqlalchemy import select
     from app.models.translation import TranslationRevision
@@ -425,21 +529,74 @@ def ask_book(
     history: list[dict] | None = None,
     db=None,
 ) -> dict:
-    # Step 1: Retrieve evidence from the selected book.
-    intent = _classify_question_intent(question)
-    effective_limit = min(max(limit, 7), 8) if intent in {"characters", "summary_or_theme"} else limit
-    args = {"question": question, "book_id": book_id, "limit": effective_limit}
-    if owner_id:
-        args["owner_id"] = owner_id
-    if canonical_version:
-        args["canonical_version"] = canonical_version
-    retrieved = search_book(**args)
+    # Step 1: Adaptive question routing & retrieval.
+    intent = classify_question_intent(question)
+    budget_tokens = model_context_budget()
+    book_units = _load_book_units_for_rag(db, book_id, canonical_version)
+    all_book_unit_ids = [u["source_unit_ids"][0] for u in book_units if u.get("source_unit_ids")]
+    book_translations = _load_translated_unit_texts(db, all_book_unit_ids)
+
+    total_book_tokens = sum(
+        estimate_tokens(book_translations.get(u["source_unit_ids"][0]) or u["text"])
+        for u in book_units
+    )
+    is_short_book = bool(book_units) and can_use_short_book_path(total_book_tokens, budget_tokens)
+
+    retrieved: list[dict] = []
+    if is_short_book and intent == "opening":
+        ch1 = [u for u in book_units if u["chapter"] == book_units[0]["chapter"]]
+        keep_n = min(max(2, len(ch1) // 3), max(2, int(len(book_units) * 0.4)))
+        retrieved = ch1[:keep_n]
+    elif is_short_book and intent == "ending":
+        last_ch = book_units[-1]["chapter"]
+        ch_last = [u for u in book_units if u["chapter"] == last_ch]
+        keep_n = max(2, len(ch_last) // 3)
+        retrieved = ch_last[-keep_n:]
+    elif is_short_book and intent in {"summary_or_theme", "characters", "counterfactual"}:
+        retrieved = list(book_units)
+    else:
+        effective_limit = min(max(limit, 7), 8) if intent in {"characters", "summary_or_theme", "opening", "ending", "chapter_summary"} else limit
+        args = {"question": question, "book_id": book_id, "limit": effective_limit}
+        if owner_id:
+            args["owner_id"] = owner_id
+        if canonical_version:
+            args["canonical_version"] = canonical_version
+        vector_hits = search_book(**args)
+
+        if intent == "chapter_summary":
+            target_ch = extract_chapter_ordinal(question)
+            if target_ch is not None:
+                ch_hits = [h for h in vector_hits if h.get("chapter") == target_ch]
+                if ch_hits:
+                    vector_hits = ch_hits
+
+        if book_units:
+            lexical_candidates = []
+            for u in book_units:
+                if intent == "opening" and u["chunk_index"] >= max(2, int(len(book_units) * 0.45)):
+                    continue
+                if intent == "ending" and u["chunk_index"] < max(0, len(book_units) - max(2, len(book_units) // 3)):
+                    continue
+                uid = u["source_unit_ids"][0]
+                cand = dict(u)
+                cand["search_text"] = f"{u['text']}\n{book_translations.get(uid, '')}".strip()
+                lexical_candidates.append(cand)
+            lexical_hits = bm25_rank_passages(question, lexical_candidates)[:effective_limit]
+            if intent == "opening":
+                vector_hits = [h for h in vector_hits if h.get("chapter", 1) == 1 and (h.get("chunk_index") or 0) <= max(3, len(book_units))]
+            retrieved = rrf_fuse(vector_hits, lexical_hits, limit=effective_limit) if (vector_hits or lexical_hits) else []
+            # CRAG bounded 1-step neighbor recovery if hybrid retrieval yielded < 2 hits.
+            if len(retrieved) < 2 and lexical_candidates:
+                retrieved = lexical_candidates[:effective_limit]
+        else:
+            retrieved = vector_hits
 
     if not retrieved:
         return {
             "answer": REFUSAL,
             "citations": [],
             "status": "insufficient_evidence",
+            "grounding_level": "insufficient",
             "retrieved_count": 0,
         }
 
@@ -494,11 +651,12 @@ def ask_book(
         for uid in item.get("source_unit_ids") or []:
             if uid not in all_unit_ids:
                 all_unit_ids.append(uid)
-    translated_by_unit = _load_translated_unit_texts(db, all_unit_ids)
+    translated_by_unit = book_translations or _load_translated_unit_texts(db, all_unit_ids)
 
     seen_prompt_texts: set[str] = set()
     prompt_texts: dict[str, str] = {}
     translated_flags: dict[str, bool] = {}
+    used_evidence_tokens = 0
     for source_id, item in sources.items():
         loc = item.get("source_locator") or {}
         page_label = f" | Page: {loc['page']}" if loc.get("page") else ""
@@ -512,10 +670,19 @@ def ask_book(
             raw_prompt_text = item["text"]
             text_label = "Text"
             translated_flags[source_id] = False
-        # Bound each excerpt so overlapping multi-unit chunks do not blow past the model's context window.
-        prompt_text = raw_prompt_text[:1600].strip()
+
+        prompt_text = raw_prompt_text.strip()
         if prompt_text in seen_prompt_texts and len(sources) > 1:
             continue
+        est = estimate_tokens(prompt_text) + 28
+        if used_evidence_tokens + est > budget_tokens and context_parts:
+            # Trim proportionally only if a single large block would exceed remaining budget.
+            remaining_chars = max(0, int((budget_tokens - used_evidence_tokens - 28) * 3.0))
+            if remaining_chars < 240:
+                break
+            prompt_text = prompt_text[:remaining_chars].strip()
+            est = estimate_tokens(prompt_text) + 28
+        used_evidence_tokens += est
         seen_prompt_texts.add(prompt_text)
         prompt_texts[source_id] = raw_prompt_text
         context_parts.append(
@@ -563,6 +730,7 @@ def ask_book(
             "answer": REFUSAL,
             "citations": [],
             "status": "insufficient_evidence",
+            "grounding_level": "insufficient",
             "retrieved_count": len(retrieved),
         }
 
@@ -571,6 +739,7 @@ def ask_book(
             "answer": INCOMPLETE_FALLBACK,
             "citations": [],
             "status": "incomplete_generation",
+            "grounding_level": "insufficient",
             "retrieved_count": len(retrieved),
         }
 
@@ -618,9 +787,16 @@ def ask_book(
         seen_locations.add(dedup_key)
         citations_out.append(item)
 
+    has_verified_spans = bool(citations_out) and all(
+        c.get("precision") in {"span", "sentence"} and _is_meaningful_evidence(c.get("evidence_text") or "")
+        for c in citations_out
+    )
+    grounding_level = "verified" if has_verified_spans else ("partial" if citations_out else "insufficient")
+
     return {
         "answer": draft.answer.strip(),
         "citations": citations_out,
         "status": "answered",
+        "grounding_level": grounding_level,
         "retrieved_count": len(retrieved),
     }

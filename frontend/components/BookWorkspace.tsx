@@ -236,7 +236,13 @@ export default function BookWorkspace({ bookId }: { bookId: string }) {
       });
       setMessages(current => [
         ...current,
-        { role: "assistant", content: answer.answer, citations: answer.citations, status: answer.status },
+        {
+          role: "assistant",
+          content: answer.answer,
+          citations: answer.citations,
+          status: answer.status,
+          grounding_level: answer.grounding_level,
+        },
       ]);
     } catch (reason) {
       if (reason instanceof Error && reason.name === "AbortError") return;
