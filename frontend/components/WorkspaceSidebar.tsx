@@ -330,7 +330,7 @@ export default function WorkspaceSidebar({
                 <circle cx="11" cy="11" r="8" />
                 <line x1="21" y1="21" x2="16.65" y2="16.65" />
               </svg>
-              <span className="lib-sidebar-label">Search workspace</span>
+              <span className="lib-sidebar-label">Tìm kiếm nhanh</span>
             </span>
             <span className="lib-shortcut-key lib-sidebar-label">⌘K</span>
           </button>
@@ -346,11 +346,11 @@ export default function WorkspaceSidebar({
               <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
               <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
             </svg>
-            <span className="lib-sidebar-label">My Library</span>
+            <span className="lib-sidebar-label">Thư viện của tôi</span>
           </Link>
 
           <div className="lib-sidebar-section lib-sidebar-label">
-            <span className="lib-sidebar-heading">Recently opened</span>
+            <span className="lib-sidebar-heading">Mở gần đây</span>
             {books.length === 0 ? (
               <span className="lib-sidebar-empty">Chưa có sách nào</span>
             ) : (
@@ -362,7 +362,7 @@ export default function WorkspaceSidebar({
                 >
                   <span className="lib-recent-title">{book.title || book.filename}</span>
                   <span className="lib-recent-fmt">
-                    {book.chapter_count > 0 ? `${book.chapter_count} ch` : (book.source_format || "TXT").toUpperCase()}
+                    {book.chapter_count > 0 ? `${book.chapter_count} chương` : (book.source_format || "TXT").toUpperCase()}
                   </span>
                 </Link>
               ))
@@ -370,10 +370,10 @@ export default function WorkspaceSidebar({
           </div>
 
           <div className="lib-sidebar-section lib-sidebar-label">
-            <span className="lib-sidebar-heading">Current book</span>
+            <span className="lib-sidebar-heading">Sách đang mở</span>
             {renderBookTabLink(
               "read",
-              "Reader",
+              "Đọc sách",
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z" />
                 <path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z" />
@@ -381,7 +381,7 @@ export default function WorkspaceSidebar({
             )}
             {renderBookTabLink(
               "translation",
-              "Translation",
+              "Dịch thuật",
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="m5 8 6 6" />
                 <path d="m4 14 6-6 2-3" />
@@ -393,7 +393,7 @@ export default function WorkspaceSidebar({
             )}
             {renderBookTabLink(
               "memory",
-              "Book Memory",
+              "Bộ nhớ sách",
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M12 2a7 7 0 0 0-7 7c0 2.5 1.3 4.7 3.3 5.9L9 19h6l.7-4.1A7 7 0 0 0 12 2z" />
                 <line x1="9" y1="22" x2="15" y2="22" />
@@ -401,7 +401,7 @@ export default function WorkspaceSidebar({
             )}
             {renderBookTabLink(
               "search",
-              "Search inside book",
+              "Tìm trong sách",
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
                 <circle cx="11.5" cy="14.5" r="2.5" />
@@ -410,7 +410,7 @@ export default function WorkspaceSidebar({
             )}
             {renderBookTabLink(
               "chat",
-              "Ask AI",
+              "Hỏi AI",
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
               </svg>,
@@ -418,7 +418,7 @@ export default function WorkspaceSidebar({
           </div>
 
           <div className="lib-sidebar-section lib-sidebar-label">
-            <span className="lib-sidebar-heading">Recent conversations</span>
+            <span className="lib-sidebar-heading">Hội thoại gần đây</span>
             {conversations.length === 0 ? (
               <span className="lib-sidebar-empty">Chưa có hội thoại</span>
             ) : (
