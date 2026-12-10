@@ -80,7 +80,7 @@ def _book_out(
     cover_key = value.pop("cover_storage_key", None)
     if cover_key:
         version = int(book.updated_at.timestamp()) if book.updated_at else 1
-        value["cover_url"] = f"/api/storage/books/{book.id}/cover?v={version}"
+        value["cover_url"] = f"/backend/storage/books/{book.id}/cover?v={version}"
     else:
         value["cover_url"] = None
     if translation_info is not None:
