@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import WorkspaceSidebar from "@/components/WorkspaceSidebar";
+import LibraryGuideTour from "@/components/LibraryGuideTour";
 import { api, ApiError } from "@/lib/api";
 import type { Book, IngestionJob, Profile } from "@/lib/types";
 
@@ -86,6 +87,7 @@ export default function LibraryWorkspace() {
   const [coverFile, setCoverFile] = useState<File | null>(null);
   const [coverPreviewUrl, setCoverPreviewUrl] = useState<string | null>(null);
   const [modalBusy, setModalBusy] = useState(false);
+  const [tourOpen, setTourOpen] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -190,6 +192,43 @@ export default function LibraryWorkspace() {
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Đăng xuất thất bại.");
     }
+  }
+
+  useEffect(() => {
+    if (loading || !profile || books.length > 0 || offset > 0) return;
+    const storageKey = `folioryn_library_tour_v1:${profile.id}`;
+    try {
+      if (window.localStorage.getItem(storageKey) !== "seen") {
+        setTourOpen(true);
+      }
+    } catch {
+      setTourOpen(true);
+    }
+  }, [loading, profile, books.length, offset]);
+
+  function markTourSeen() {
+    if (!profile) return;
+    try {
+      window.localStorage.setItem(`folioryn_library_tour_v1:${profile.id}`, "seen");
+    } catch {
+      // Ignore storage quota errors in restricted browsers.
+    }
+  }
+
+  function closeTour() {
+    markTourSeen();
+    setTourOpen(false);
+  }
+
+  function finishTour() {
+    markTourSeen();
+    setTourOpen(false);
+    focusUpload();
+  }
+
+  function openTourManual() {
+    setShowUpload(true);
+    setTourOpen(true);
   }
 
   function focusUpload() {
@@ -364,22 +403,27 @@ export default function LibraryWorkspace() {
                 : `${books.length} sách · ${Math.max(1, languageCodes.length)} ngôn ngữ`}
             </span>
           </div>
-          <button type="button" onClick={focusUpload} className="button">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-              <polyline points="14 2 14 8 20 8" />
-              <line x1="12" y1="18" x2="12" y2="12" />
-              <polyline points="9 15 12 12 15 15" />
-            </svg>
-            <span>Tải sách lên</span>
-          </button>
+          <div data-tour="topbar-actions" style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <button type="button" onClick={openTourManual} className="button quiet compact">
+              Hướng dẫn
+            </button>
+            <button type="button" onClick={focusUpload} className="button">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                <polyline points="14 2 14 8 20 8" />
+                <line x1="12" y1="18" x2="12" y2="12" />
+                <polyline points="9 15 12 12 15 15" />
+              </svg>
+              <span>Tải sách lên</span>
+            </button>
+          </div>
         </header>
 
         <div className="lib-content">
           {error && <p role="alert" className="status error">{error}</p>}
 
           {(showUpload || (books.length === 0 && offset === 0 && !loading)) && (
-            <section id="upload" className="lib-upload-drawer" aria-label="Tải sách lên">
+            <section id="upload" data-tour="upload-zone" className="lib-upload-drawer" aria-label="Tải sách lên">
               <div className="lib-upload-panel-head">
                 <div>
                   <p className="eyebrow">Thêm vào kệ sách</p>
@@ -904,6 +948,8 @@ export default function LibraryWorkspace() {
           </div>
         </div>
       )}
+
+      <LibraryGuideTour open={tourOpen} onClose={closeTour} onFinish={finishTour} />
     </div>
   );
 }

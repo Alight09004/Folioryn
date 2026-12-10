@@ -283,7 +283,7 @@ export default function WorkspaceSidebar({
   }
 
   return (
-    <aside id="app-sidebar" className={`lib-sidebar${collapsed ? " is-collapsed" : ""}`}>
+    <aside id="app-sidebar" data-tour="sidebar" className={`lib-sidebar${collapsed ? " is-collapsed" : ""}`}>
       <div className="lib-sidebar-top">
         <div className="lib-sidebar-brand">
           <BrandMark href="/library" />
