@@ -112,6 +112,10 @@ def _classify_question_intent(question: str) -> str:
             "nói về điều gì",
             "nội dung chính",
             "kể về gì",
+            "kết thúc",
+            "kết cục",
+            "cuối truyện",
+            "ending",
             "what is this book about",
         )
     ):
@@ -270,7 +274,7 @@ def generate_answer_ollama(question: str, context: str) -> AnswerDraft:
             format=AnswerDraft.model_json_schema(),
             options={
                 "temperature": 0,
-                "num_ctx": 4096,
+                "num_ctx": int(os.getenv("OLLAMA_RAG_NUM_CTX", "8192")),
                 "num_predict": 700,
             },
         )
@@ -492,6 +496,7 @@ def ask_book(
                 all_unit_ids.append(uid)
     translated_by_unit = _load_translated_unit_texts(db, all_unit_ids)
 
+    seen_prompt_texts: set[str] = set()
     prompt_texts: dict[str, str] = {}
     for source_id, item in sources.items():
         loc = item.get("source_locator") or {}
@@ -499,12 +504,17 @@ def ask_book(
         unit_ids = item.get("source_unit_ids") or []
         translated_parts = [translated_by_unit[uid] for uid in unit_ids if uid in translated_by_unit]
         if translated_parts:
-            prompt_text = "\n\n".join(translated_parts)
+            raw_prompt_text = "\n\n".join(translated_parts)
             text_label = "Vietnamese Translation"
         else:
-            prompt_text = item["text"]
+            raw_prompt_text = item["text"]
             text_label = "Text"
-        prompt_texts[source_id] = prompt_text
+        # Bound each excerpt so overlapping multi-unit chunks do not blow past the model's context window.
+        prompt_text = raw_prompt_text[:1600].strip()
+        if prompt_text in seen_prompt_texts and len(sources) > 1:
+            continue
+        seen_prompt_texts.add(prompt_text)
+        prompt_texts[source_id] = raw_prompt_text
         context_parts.append(
             f"[{source_id}]\n"
             f"Book: {item['filename']}\n"
