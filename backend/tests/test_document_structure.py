@@ -135,3 +135,27 @@ def test_private_maurice_exact_reference_if_available():
     assert "cover_ocr_requires_source_review" in extracted.warnings
     assert all(canonical.text[u["start"]:u["end"]].strip() for u in canonical.units)
     assert all(canonical.text[c["start"]:c["end"]].strip() for c in canonical.chunks)
+
+
+def test_structure_pdf_strips_running_headers_and_footers_while_keeping_chapters():
+    raw = Extraction(
+        blocks=[
+            ParsedBlock("Annotated by Purple Culture\nChapter 1\nMara opened the door.\nPage 1", "paragraph", {"format": "pdf", "page": 1}),
+            ParsedBlock("Annotated by Purple Culture\nShe looked out at the snow.\nPage 2", "paragraph", {"format": "pdf", "page": 2}),
+            ParsedBlock("Annotated by Purple Culture\nChapter 2\nIlya arrived at dusk.\nPage 3", "paragraph", {"format": "pdf", "page": 3}),
+        ],
+        expected_sections=3,
+        processed_sections=3,
+        warnings=[],
+        needs_review=False,
+    )
+    structured = structure_pdf(raw, [])
+    body_text = "\n".join(b.text for b in structured.blocks if b.formatting.get("translate_default", True))
+    assert "Annotated by Purple Culture" not in body_text
+    assert "Page 1" not in body_text
+    assert "Page 2" not in body_text
+    assert "Page 3" not in body_text
+    assert "Chapter 1" in body_text
+    assert "Chapter 2" in body_text
+    assert "Mara opened the door." in body_text
+    assert "Ilya arrived at dusk." in body_text
