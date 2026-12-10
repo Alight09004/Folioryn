@@ -3,9 +3,6 @@ import BrandMark from "@/components/BrandMark";
 import LakesideCanvas from "@/components/LakesideCanvas";
 import OpenWorkspaceButton from "@/components/OpenWorkspaceButton";
 
-const PREVIEW_COVER_URL =
-  "https://lh3.googleusercontent.com/aida/ALJJyrCplsxB2ju5HvxbRzer4GWfEbq290P2q5Y2AGLzR7T_mYs3qrw1GSQsyBW-DKqiNZ-4s5s077vrdbhO7lWBzmGLxpCHvVx3cdNpwex8vURnwCX6rYq5SSZ6Kdkg16IZeU4ApCv9gVCzzWVOHqXnpvtPAkcnjZ2x4dBmlaKsh3XQj9-v2WYX_MVdG4OGjCl7ikskugee4-TMuQneaKNXLuudNnvCT_Gn1Bes55qmbI2Ua5wC7o9abyGYNqqM6cLS";
-
 export default function Landing() {
   return (
     <div className="landing-page">
@@ -62,12 +59,6 @@ export default function Landing() {
           <div className="preview-card preview-glass" aria-label="Xem trước giao diện đọc song ngữ">
             <div className="preview-head">
               <div className="preview-book">
-                <img
-                  src={PREVIEW_COVER_URL}
-                  alt="The Golden Compass"
-                  className="preview-cover"
-                  referrerPolicy="no-referrer"
-                />
                 <span className="preview-book-title">The Golden Compass · Chương 11</span>
               </div>
               <span className="preview-pill">Song ngữ Anh – Việt</span>
