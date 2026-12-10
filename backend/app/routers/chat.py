@@ -114,6 +114,7 @@ def ask_question(request: AskRequest, db: Session = Depends(get_db)):
         ).limit(4)).all()
         if prior_rows:
             args["history"] = [{"role": row.role, "content": row.content} for row in reversed(prior_rows)]
+    args["db"] = db
     result = ask_book(**args)
     from app.services.citation_provenance import locator_for_span
     for citation in result.get("citations", []):

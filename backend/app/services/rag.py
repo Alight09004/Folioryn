@@ -277,6 +277,27 @@ def generate_answer(question: str, context: str) -> AnswerDraft:
     return generate_answer_ollama(question, context)
 
 
+def _load_translated_unit_texts(db, unit_ids: list[str], target_language: str = "Vietnamese") -> dict[str, str]:
+    if db is None or not unit_ids:
+        return {}
+    from sqlalchemy import select
+    from app.models.translation import TranslationRevision
+
+    rows = db.scalars(
+        select(TranslationRevision)
+        .where(
+            TranslationRevision.unit_id.in_(unit_ids),
+            TranslationRevision.target_language == target_language,
+        )
+        .order_by(TranslationRevision.revision.desc())
+    ).all()
+    translated: dict[str, str] = {}
+    for row in rows:
+        if row.unit_id not in translated and row.translated_text and row.translated_text.strip():
+            translated[row.unit_id] = row.translated_text.strip()
+    return translated
+
+
 def ask_book(
     question: str,
     book_id: str,
@@ -284,6 +305,7 @@ def ask_book(
     owner_id: str | None = None,
     canonical_version: str | None = None,
     history: list[dict] | None = None,
+    db=None,
 ) -> dict:
     # Step 1: Retrieve evidence from the selected book.
     intent = _classify_question_intent(question)
@@ -349,14 +371,29 @@ def ask_book(
                 + "\n".join(recent_lines)
             )
 
+    all_unit_ids: list[str] = []
+    for item in sources.values():
+        for uid in item.get("source_unit_ids") or []:
+            if uid not in all_unit_ids:
+                all_unit_ids.append(uid)
+    translated_by_unit = _load_translated_unit_texts(db, all_unit_ids)
+
     for source_id, item in sources.items():
         loc = item.get("source_locator") or {}
         page_label = f" | Page: {loc['page']}" if loc.get("page") else ""
+        unit_ids = item.get("source_unit_ids") or []
+        translated_parts = [translated_by_unit[uid] for uid in unit_ids if uid in translated_by_unit]
+        if translated_parts:
+            prompt_text = "\n\n".join(translated_parts)
+            text_label = "Vietnamese Translation"
+        else:
+            prompt_text = item["text"]
+            text_label = "Text"
         context_parts.append(
             f"[{source_id}]\n"
             f"Book: {item['filename']}\n"
             f"Chapter: {item['chapter']}{page_label}\n"
-            f"Text:\n{item['text']}"
+            f"{text_label}:\n{prompt_text}"
         )
 
     context = "\n\n---\n\n".join(context_parts)
