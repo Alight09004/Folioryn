@@ -1,0 +1,15 @@
+{
+  "version": "rag_benchmark_holdout_v1",
+  "cases": [
+    {"id":"h01","book":"last_leaf","question":"Người nghệ sĩ nào tạo ra chiếc lá cuối trên tường?","expected_status":"answered"},
+    {"id":"h02","book":"last_leaf","question":"Johnsy bị chẩn đoán mắc bệnh gì?","expected_status":"answered"},
+    {"id":"h03","book":"multi_chapter","question":"Hãy tóm lược sự kiện chính của chương thứ ba.","expected_status":"answered"},
+    {"id":"h04","book":"cjk_zh_cn","question":"Tên người họa sĩ vẽ lá thường xuân cuối là gì?","expected_status":"answered"},
+    {"id":"h05","book":"perrault","question":"Con vật nào đã đánh lừa cô bé?","expected_status":"answered"},
+    {"id":"h06","book":"last_leaf","question":"Cha ruột của Sue được gọi là gì?","expected_status":"insufficient_evidence"},
+    {"id":"h07","book":"perrault","question":"Cô bé Quàng Khăn Đỏ chào đời năm nào?","expected_status":"insufficient_evidence"},
+    {"id":"h08","book":"multi_chapter","question":"Người viết tác phẩm đã sáng tác nó tại thành phố nào?","expected_status":"insufficient_evidence"},
+    {"id":"h09","book":"perrault","question":"Tên khai sinh của bà ngoại được kể là gì?","expected_status":"insufficient_evidence"},
+    {"id":"h10","book":"cjk_mul","question":"Rùa có cân nặng chính xác là bao nhiêu?","expected_status":"insufficient_evidence"}
+  ]
+}

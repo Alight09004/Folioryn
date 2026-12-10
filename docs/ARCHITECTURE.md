@@ -6,7 +6,7 @@ Upload D1 (`POST /ingestion/upload`) ghi Book và IngestionJob trước, lưu or
 
 Người dùng tạo `TranslationJob` qua API; `app.worker` claim theo PostgreSQL lease/fencing, dịch tuần tự chapter bằng Ollama hoặc provider cấu hình, lưu TranslationRevision theo unit và fingerprint, tạo recap/proposal; memory được duyệt có ưu tiên cao hơn gợi ý. Frontend hiện dùng identifier backend `Vietnamese` cho job và Reader. Reader đọc source span từ normalized object và revision theo `SourceUnit.id`.
 
-Search dùng Sentence Transformers local + Qdrant; filter owner/book trong truy vấn. Chat lấy excerpt rồi gọi provider và chỉ chấp nhận citation ID có trong context. Auth dùng opaque HttpOnly session cookie; `authenticated_db` và `owned_book` kiểm tra owner. Local dev có `STORAGE_BACKEND=local`, `QDRANT_PATH` riêng; production R2/Qdrant không được dùng làm test.
+Search dùng Sentence Transformers local + Qdrant; filter owner/book trong truy vấn. Chat lấy excerpt rồi gọi provider và chỉ chấp nhận citation ID thực sự có trong prompt. `locator_verified` chỉ xác nhận vị trí đoạn nguồn; `claim_supported` chỉ là `true` cho trường hợp câu trả lời trích nguyên văn khớp từng đoạn chứng cứ được chọn, `false` cho một số mâu thuẫn xác định được, còn lại `null`. Giao diện hiển thị nhãn trung tính khi chưa chứng minh được hỗ trợ ngữ nghĩa. Auth dùng opaque HttpOnly session cookie; `authenticated_db` và `owned_book` kiểm tra owner. Local dev có `STORAGE_BACKEND=local`, `QDRANT_PATH` riêng; production R2/Qdrant không được dùng làm test.
 
 ## D1.1: PDF theo trang và OCR cục bộ
 

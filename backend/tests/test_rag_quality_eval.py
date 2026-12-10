@@ -213,6 +213,106 @@ def test_unanswerable_question_fails_closed(monkeypatch):
     assert result["citations"] == []
 
 
+def test_valid_source_locator_does_not_prove_claim_support(monkeypatch):
+    monkeypatch.setattr(rag, "search_book", lambda **kwargs: LAST_LEAF_CHUNKS)
+    monkeypatch.setattr(
+        rag,
+        "generate_answer",
+        lambda question, context: AnswerDraft(
+            answer="Johnsy sinh năm 1987 [S1].",
+            sufficient_evidence=True,
+            citation_ids=["S1"],
+        ),
+    )
+    result = ask_book("Johnsy sinh năm nào?", "book-leaf")
+    assert result["status"] == "insufficient_evidence"
+    assert result["claim_supported"] is False
+    assert result["locator_verified"] is False
+
+
+def test_cjk_sentence_is_not_mistaken_for_short_fragment():
+    assert not rag._is_incomplete_or_degenerate_answer(
+        "Ai đã vẽ chiếc lá?", "老贝尔曼在暴风雨的夜晚把最后一片常春藤叶画在了墙上。"
+    )
+
+
+def test_chapter_summary_uses_requested_chapter_units(monkeypatch):
+    units = [dict(LAST_LEAF_CHUNKS[0], chapter=number, chunk_index=number,
+                  source_unit_ids=[f"unit-{number}"]) for number in (1, 2, 3, 4)]
+    monkeypatch.setattr(rag, "_load_book_units_for_rag", lambda *args: units)
+    monkeypatch.setattr(rag, "search_book", lambda **kwargs: units[:2])
+    seen = {}
+    def draft(question, context):
+        seen["context"] = context
+        return AnswerDraft(answer="Chapter three contains the expected passage [S1].",
+                           sufficient_evidence=True, citation_ids=["S1"])
+    monkeypatch.setattr(rag, "generate_answer", draft)
+    result = ask_book("Tóm tắt chương 3", "book-leaf")
+    assert result["status"] == "answered"
+    assert result["citations"][0]["chapter"] == 3
+    assert "Chapter: 1" not in seen["context"]
+
+
+@pytest.mark.parametrize("question,answer,evidence", [
+    ("Tên cha ruột của Sue là gì?", "Cha Sue là Johnsy [S1].",
+     "Sue cared for Johnsy while she was ill."),
+    ("Tác giả viết sách ở thành phố nào?", "Ông viết ở thành phố cổ [S1].",
+     "Minh entered the old city with a clock."),
+    ("Bà ngoại tên thật là gì?", "Bà tên là Rose [S1].",
+     "The grandmother opened the door for the visitor."),
+    ("Tên khai sinh của bà ngoại là gì?", "Tên bà là Rose [S1].",
+     "The grandmother opened the door for the visitor."),
+    ("Người viết đã sáng tác truyện tại thành phố nào?", "Ở thành phố cổ [S1].",
+     "Minh entered the old city with a clock."),
+])
+def test_unstated_relationship_is_not_supported(question, answer, evidence):
+    assert rag._assess_claim_support(question, answer, [evidence]) is False
+
+
+def test_numeric_question_rejects_tangential_answer_without_quantity():
+    assert rag._assess_claim_support(
+        "Johnsy sinh vào năm nào?", "Johnsy sống ở Greenwich Village [S1].",
+        ["Johnsy lived with Sue in Greenwich Village."],
+    ) is False
+
+
+def test_omitted_prompt_source_cannot_be_cited(monkeypatch):
+    giant = dict(LAST_LEAF_CHUNKS[0], text="A storm crossed the city. " * 1000)
+    other = dict(LAST_LEAF_CHUNKS[1], text="Behrman painted the leaf in the storm.")
+    seen = {}
+    hits = [giant] + [dict(other, chunk_index=i,
+                           text=other["text"] + (f" Unique passage {i}." * 100))
+                      for i in range(2, 11)]
+    monkeypatch.setattr(rag, "search_book", lambda **kwargs: hits)
+    monkeypatch.setattr(rag, "model_context_budget", lambda: 1800)
+    def fake_generate(question, context):
+        seen["context"] = context
+        return AnswerDraft(answer="Behrman painted the leaf [S10].",
+                           sufficient_evidence=True, citation_ids=["S10"])
+    monkeypatch.setattr(rag, "generate_answer", fake_generate)
+    result = ask_book("Who painted the leaf?", "book-leaf")
+    assert "[S1]" in seen["context"] and "[S10]" not in seen["context"]
+    assert len(seen["context"]) < 7000
+    assert result["status"] == "insufficient_evidence"
+
+
+def test_exact_claim_needs_matching_cited_evidence_span(monkeypatch):
+    monkeypatch.setattr(rag, "search_book", lambda **kwargs: [LAST_LEAF_CHUNKS[1]])
+    monkeypatch.setattr(rag, "generate_answer", lambda question, context: AnswerDraft(
+        answer="Old Behrman was a painter who lived on the first floor. [S1]",
+        sufficient_evidence=True, citation_ids=["S1"],
+    ))
+    monkeypatch.setattr(rag, "_extract_evidence_span", lambda *args, **kwargs: {
+        "excerpt": "Sue and Johnsy lived upstairs in the studio.",
+        "evidence_text": "Sue and Johnsy lived upstairs in the studio.",
+        "evidence_start": None, "evidence_end": None, "precision": "sentence",
+    })
+    result = ask_book("Who was Behrman?", "book-leaf")
+    assert result["status"] == "answered"
+    assert result["claim_supported"] is None
+    assert result["grounding_level"] == "evidence_linked"
+
+
 def test_intent_classification_for_character_and_overview_paraphrases():
     assert rag._classify_question_intent("Nhân vật chính là ai?") == "characters"
     assert rag._classify_question_intent("Ai là nhân vật trung tâm?") == "characters"

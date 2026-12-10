@@ -242,6 +242,8 @@ export default function BookWorkspace({ bookId }: { bookId: string }) {
           citations: answer.citations,
           status: answer.status,
           grounding_level: answer.grounding_level,
+          locator_verified: answer.locator_verified,
+          claim_supported: answer.claim_supported,
         },
       ]);
     } catch (reason) {

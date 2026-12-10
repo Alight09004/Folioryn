@@ -74,11 +74,14 @@ Rules:
    - Cite only source IDs (e.g. [S1], [S2]) that directly support a claim in your answer. Do not cite unrelated excerpts.
    - Include inline markers like [S1] in `answer` and list those exact IDs in `citation_ids`.
 8. Insufficient evidence:
-   - Reserve sufficient_evidence = false ONLY when the excerpts do not contain relevant information to address the question (for example, unrelated facts or characters/events absent from the excerpts). When false, set citation_ids to [] and answer to "".
+   - A passage mentioning a person or place is not evidence for a requested relationship. For example, two characters appearing together does not establish parentage, and a character visiting a city does not establish where the author wrote the book. If the requested relationship is not stated, set sufficient_evidence = false.
+   - Distinguish an explicit ending that rules out a proposed outcome from a missing biographical or character fact. Do not assert that an unnamed person or event never existed merely because a few excerpts omit it.
+   - Set sufficient_evidence = false when the specific requested fact is absent. Then set citation_ids to [] and answer to "". Do not cite tangential excerpts to support a guess.
 """
 
 _SPACED_LETTERS_RE = re.compile(r"(?<![A-Za-zÀ-ỹ])(?:[A-Za-zÀ-ỹ]\s+){3,}[A-Za-zÀ-ỹ](?![A-Za-zÀ-ỹ])")
 _INLINE_CITE_RE = re.compile(r"\[(S\d+)\]")
+_CLAIM_NUMBER_RE = re.compile(r"(?<!\w)\d+(?:[.,]\d+)?(?!\w)")
 _TRAILING_DANGLING_RE = re.compile(
     r"(?:\b(?:là|của|và|vì|nhưng|hoặc|nên|để|khi|rằng|mà|với|từ|trong|cho|những|các|một|the|of|and|is|was|to|for|with|in|that)\s*)$",
     re.IGNORECASE,
@@ -148,6 +151,50 @@ def _is_meaningful_evidence(text: str) -> bool:
         return True
     words = re.findall(r"[A-Za-zÀ-ỹ0-9]+", clean)
     return len(words) >= 4 and len(clean) >= 22
+
+
+def _assess_claim_support(
+    question: str, answer: str, cited_prompt_texts: list[str],
+    cited_original_texts: list[str] | None = None,
+) -> bool | None:
+    """Cheap, high-precision checks; unknown is never presented as verified.
+
+    An uncited number is a concrete contradiction. A verbatim answer is the only
+    machine case we affirm here; paraphrases and cross-language claims need
+    human review rather than a lexical-overlap guess or a second model call.
+    """
+    claim = _INLINE_CITE_RE.sub("", answer).strip()
+    evidence = "\n".join(cited_prompt_texts)
+    if not claim or not evidence:
+        return None
+    q = question.casefold()
+    ev = evidence.casefold()
+    relation_cues = None
+    if any(phrase in q for phrase in ("cha ruột", "biological father", "father's name")):
+        relation_cues = ("cha ruột", "cha của", "bố của", "father", "dad", "père")
+    elif any(phrase in q for phrase in ("tên thật", "tên khai sinh", "real name", "birth name")):
+        relation_cues = ("tên thật", "tên khai sinh", "real name", "birth name", "s'appelait", "was named")
+    elif any(phrase in q for phrase in ("tác giả", "người viết", "author")) and any(
+        phrase in q for phrase in ("viết", "sáng tác", "wrote", "written")
+    ):
+        relation_cues = ("tác giả", "người viết", "author", "écrivain", "writer")
+    if relation_cues and not any(cue in ev for cue in relation_cues):
+        return False
+    asks_exact_quantity = bool(re.search(r"\bsinh\b.{0,12}\bnăm nào\b", q)) or any(
+        phrase in q for phrase in ("nặng bao nhiêu", "what year was", "how much does")
+    )
+    if asks_exact_quantity and not _CLAIM_NUMBER_RE.search(claim):
+        return False
+    cited_numbers = set(_CLAIM_NUMBER_RE.findall(evidence))
+    if set(_CLAIM_NUMBER_RE.findall(claim)) - cited_numbers - set(_CLAIM_NUMBER_RE.findall(question)):
+        return False
+    normalized_claim = " ".join(claim.casefold().split()).strip(" .!?,;:\"'“”")
+    if len(normalized_claim) >= 24 and all(
+        normalized_claim in " ".join(text.casefold().split())
+        for text in (cited_original_texts or cited_prompt_texts)
+    ):
+        return True
+    return None
 
 
 def _extract_evidence_span(
@@ -264,13 +311,14 @@ def _is_incomplete_or_degenerate_answer(question: str, answer: str) -> bool:
     stripped = (answer or "").strip()
     if not stripped:
         return True
-    has_terminal_punct = stripped[-1] in ".!?\"'”)]"
+    has_terminal_punct = stripped[-1] in ".!?。！？\"'”)]"
     if not has_terminal_punct and _TRAILING_DANGLING_RE.search(stripped):
         return True
     words = stripped.split()
     q_lower = question.lower()
     is_yes_no = any(k in q_lower for k in ("có phải", "đúng không", "is it", "did "))
-    if not has_terminal_punct and not is_yes_no and (len(words) <= 3 or len(stripped) < 18):
+    has_cjk_sentence = len(_CJK_RE.findall(stripped)) >= 10
+    if not has_terminal_punct and not is_yes_no and not has_cjk_sentence and (len(words) <= 3 or len(stripped) < 18):
         return True
     return False
 
@@ -448,8 +496,12 @@ def _load_book_units_for_rag(db, book_id: str, canonical_version: str | None = N
     book = db.get(Book, book_id)
     if book is None:
         return []
+    selected_version = canonical_version if canonical_version is not None else book.canonical_version
     chapters = db.scalars(
-        select(Chapter).where(Chapter.book_id == book_id).order_by(Chapter.ordinal.asc())
+        select(Chapter).where(
+            Chapter.book_id == book_id,
+            Chapter.canonical_version == selected_version,
+        ).order_by(Chapter.ordinal.asc())
     ).all()
     if not chapters:
         return []
@@ -464,7 +516,7 @@ def _load_book_units_for_rag(db, book_id: str, canonical_version: str | None = N
     units = db.scalars(
         select(SourceUnit)
         .join(Chapter, SourceUnit.chapter_id == Chapter.id)
-        .where(Chapter.book_id == book_id)
+        .where(Chapter.book_id == book_id, Chapter.canonical_version == selected_version)
         .order_by(Chapter.ordinal.asc(), SourceUnit.ordinal.asc())
     ).all()
     ch_map = {ch.id: ch for ch in chapters}
@@ -479,7 +531,7 @@ def _load_book_units_for_rag(db, book_id: str, canonical_version: str | None = N
         unit_orig = ch_str[rel_start:rel_end].strip() if ch_str else ""
         if not unit_orig:
             continue
-        loc = locator_for_span(db, book_id, canonical_version or book.canonical_version, unit.source_start, unit.source_end, None)
+        loc = locator_for_span(db, book_id, selected_version, unit.source_start, unit.source_end, None)
         items.append(
             {
                 "score": 1.0,
@@ -492,7 +544,7 @@ def _load_book_units_for_rag(db, book_id: str, canonical_version: str | None = N
                 "source_start": unit.source_start,
                 "source_end": unit.source_end,
                 "source_unit_ids": [unit.id],
-                "canonical_version": canonical_version or book.canonical_version,
+                "canonical_version": selected_version,
                 "source_locator": loc,
             }
         )
@@ -554,6 +606,8 @@ def ask_book(
         retrieved = ch_last[-keep_n:]
     elif is_short_book and intent in {"summary_or_theme", "characters", "counterfactual"}:
         retrieved = list(book_units)
+    elif intent == "chapter_summary" and book_units and (target_ch := extract_chapter_ordinal(question)) is not None:
+        retrieved = [u for u in book_units if u["chapter"] == target_ch]
     else:
         effective_limit = min(max(limit, 7), 8) if intent in {"characters", "summary_or_theme", "opening", "ending", "chapter_summary"} else limit
         args = {"question": question, "book_id": book_id, "limit": effective_limit}
@@ -675,7 +729,7 @@ def ask_book(
         if prompt_text in seen_prompt_texts and len(sources) > 1:
             continue
         est = estimate_tokens(prompt_text) + 28
-        if used_evidence_tokens + est > budget_tokens and context_parts:
+        if used_evidence_tokens + est > budget_tokens:
             # Trim proportionally only if a single large block would exceed remaining budget.
             remaining_chars = max(0, int((budget_tokens - used_evidence_tokens - 28) * 3.0))
             if remaining_chars < 240:
@@ -684,7 +738,7 @@ def ask_book(
             est = estimate_tokens(prompt_text) + 28
         used_evidence_tokens += est
         seen_prompt_texts.add(prompt_text)
-        prompt_texts[source_id] = raw_prompt_text
+        prompt_texts[source_id] = prompt_text
         context_parts.append(
             f"[{source_id}]\n"
             f"Book: {item['filename']}\n"
@@ -708,16 +762,16 @@ def ask_book(
     # Step 4: Validate cited IDs against retrieved sources.
     # Prefer inline [S#] markers actually used in the answer when present,
     # supplemented/validated against draft.citation_ids.
-    inline_ids = [m for m in _INLINE_CITE_RE.findall(draft.answer or "") if m in sources]
+    inline_ids = [m for m in _INLINE_CITE_RE.findall(draft.answer or "") if m in prompt_texts]
     valid_ids = []
     for raw_id in (inline_ids or draft.citation_ids):
         cleaned_id = raw_id.strip().strip("[]").strip()
-        if cleaned_id in sources and cleaned_id not in valid_ids:
+        if cleaned_id in prompt_texts and cleaned_id not in valid_ids:
             valid_ids.append(cleaned_id)
     if inline_ids:
         for raw_id in draft.citation_ids:
             cleaned_id = raw_id.strip().strip("[]").strip()
-            if cleaned_id in sources and cleaned_id in inline_ids and cleaned_id not in valid_ids:
+            if cleaned_id in prompt_texts and cleaned_id in inline_ids and cleaned_id not in valid_ids:
                 valid_ids.append(cleaned_id)
 
     # Fail closed when the answer has no valid citations.
@@ -744,6 +798,20 @@ def ask_book(
         }
 
     final_ids = valid_ids if inline_ids else _select_supporting_citations(draft.answer, valid_ids, sources)
+    claim_supported = _assess_claim_support(
+        question, draft.answer, [prompt_texts[source_id] for source_id in final_ids],
+        [sources[source_id]["text"] for source_id in final_ids],
+    )
+    if claim_supported is False:
+        return {
+            "answer": REFUSAL,
+            "citations": [],
+            "status": "insufficient_evidence",
+            "grounding_level": "insufficient",
+            "locator_verified": False,
+            "claim_supported": False,
+            "retrieved_count": len(retrieved),
+        }
 
     citations_out = []
     seen_locations: set[tuple] = set()
@@ -791,12 +859,22 @@ def ask_book(
         c.get("precision") in {"span", "sentence"} and _is_meaningful_evidence(c.get("evidence_text") or "")
         for c in citations_out
     )
-    grounding_level = "verified" if has_verified_spans else ("partial" if citations_out else "insufficient")
+    if claim_supported is True and any(
+        _assess_claim_support(question, draft.answer, [c.get("evidence_text") or ""]) is not True
+        for c in citations_out
+    ):
+        # An answer found elsewhere in a source does not validate this citation.
+        claim_supported = None
+    grounding_level = "verified" if has_verified_spans and claim_supported is True else (
+        "evidence_linked" if citations_out else "insufficient"
+    )
 
     return {
         "answer": draft.answer.strip(),
         "citations": citations_out,
         "status": "answered",
         "grounding_level": grounding_level,
+        "locator_verified": has_verified_spans,
+        "claim_supported": claim_supported,
         "retrieved_count": len(retrieved),
     }

@@ -356,11 +356,11 @@ export default function ReaderWorkspace({
           <div className="reader-main-inner">
             {error && <p className="status error" role="alert">{error}</p>}
             {citation && (
-              <aside className="panel" aria-label="Verified source passage">
+              <aside className="panel" aria-label="Source passage">
                 <p className="eyebrow">
                   {citation.precision === "span" || citation.precision === "sentence"
-                    ? "Verified evidence span"
-                    : "Verified source passage"}
+                    ? "Source passage"
+                    : "Source page"}
                 </p>
                 <blockquote className="reading-text">
                   <mark className="chat-evidence-mark">{citation.evidence_text || citation.text}</mark>
