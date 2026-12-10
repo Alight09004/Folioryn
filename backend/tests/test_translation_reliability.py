@@ -37,6 +37,7 @@ def test_safe_validation_subtypes(raw, code):
 
 def test_gemini_failure_proposes_only_after_bounded_retry(harness, monkeypatch):
     client, factory, book_id, _, _, _ = harness
+    monkeypatch.setenv("AUTO_FALLBACK_TO_OLLAMA", "0")
     monkeypatch.setenv("TRANSLATION_JOB_PROVIDER", "gemini")
     monkeypatch.setenv("GEMINI_API_KEY", "test-only-key")
     monkeypatch.setenv("GEMINI_COST_RATE_MICROUSD_PER_MILLION", "1000000")
@@ -267,3 +268,57 @@ def test_expired_proposal_rejected_without_mutation(harness, monkeypatch):
         db.rollback()
         assert db.get(TranslationJob, job_id).provider == "gemini"
         assert db.get(TranslationFallbackProposal, proposal.id).status == "pending"
+
+
+def test_auto_fallback_switches_gemini_to_ollama_immediately(harness, monkeypatch):
+    client, factory, book_id, _, _, _ = harness
+    monkeypatch.setenv("AUTO_FALLBACK_TO_OLLAMA", "1")
+    monkeypatch.setenv("TRANSLATION_JOB_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-only-key")
+    monkeypatch.setenv("GEMINI_COST_RATE_MICROUSD_PER_MILLION", "1000000")
+    monkeypatch.setenv("OLLAMA_FALLBACK_MODEL", "qwen2.5:3b")
+    monkeypatch.setattr(worker, "ollama_ready", lambda model=None: True)
+
+    job_id = create(client, book_id, max_cost_microusd=500000)
+
+    def translate_with_gemini_down(units, language, context, provider, model, output_cap):
+        if provider == "gemini":
+            raise HTTPException(503, "Synthetic provider unavailable")
+        return ProviderBatchResult(
+            translations=[UnitTranslation(unit_id=key, translated_text="Bản dịch " + source) for key, source in units],
+            input_tokens=20,
+            output_tokens=20,
+        )
+
+    monkeypatch.setattr(worker, "translate_units", translate_with_gemini_down)
+
+    # First attempt fails on Gemini -> switches immediately to Ollama without waiting_retry or failed.
+    assert worker.run_once(factory, "test-auto-fallback", job_id) == job_id
+    with factory() as db:
+        job = db.get(TranslationJob, job_id)
+        assert job.provider == "ollama"
+        assert job.model == "qwen2.5:3b"
+        assert job.status == "queued"
+        assert job.error_code == "provider_unavailable"
+        assert job.execution_generation == 1
+        segments = db.scalars(
+            select(TranslationProviderSegment)
+            .where(TranslationProviderSegment.job_id == job_id)
+            .order_by(TranslationProviderSegment.generation.asc())
+        ).all()
+        assert [(s.provider, s.reason) for s in segments] == [
+            ("gemini", "created"),
+            ("ollama", "provider_unavailable"),
+        ]
+
+    # Subsequent attempts run immediately on Ollama and complete the job.
+    for _ in range(150):
+        worker.run_once(factory, "test-auto-fallback", job_id)
+        with factory() as db:
+            job = db.get(TranslationJob, job_id)
+            if job.status == "completed":
+                break
+    with factory() as db:
+        job = db.get(TranslationJob, job_id)
+        assert job.status == "completed", (job.error_code, job.error_detail)
+        assert job.provider == "ollama"

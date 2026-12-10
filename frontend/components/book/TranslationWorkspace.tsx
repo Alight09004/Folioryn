@@ -3,7 +3,7 @@
 import { FormEvent, useState } from "react";
 import { api, json } from "@/lib/api";
 import type { Book, Chapter, Character, Glossary, TranslationJob } from "@/lib/types";
-import { TARGET_LANGUAGE, statusName, translationErrorLabel } from "@/components/book/bookHelpers";
+import { TARGET_LANGUAGE, statusName, translationErrorLabel, translationFallbackNotice } from "@/components/book/bookHelpers";
 
 function TranslationJobCard({
   job,
@@ -38,7 +38,16 @@ function TranslationJobCard({
           Chi phí Gemini dự tính đã dành ${((job.cost_used_microusd ?? 0) / 1_000_000).toFixed(2)} / ${((job.max_cost_microusd ?? 0) / 1_000_000).toFixed(2)} giới hạn.
         </p>
       )}
-      {job.error_code && <p role="status" className="status error">{translationErrorLabel(job)}</p>}
+      {(() => {
+        const fallbackNotice = translationFallbackNotice(job);
+        if (fallbackNotice && job.status !== "failed") {
+          return <p role="status" className="status">{fallbackNotice}</p>;
+        }
+        if (job.error_code) {
+          return <p role="status" className="status error">{translationErrorLabel(job)}</p>;
+        }
+        return null;
+      })()}
       {job.status === "waiting_retry" && job.next_attempt_at && (
         <p className="small muted">Dự kiến thử lại sau {new Date(job.next_attempt_at).toLocaleString("vi-VN")}.</p>
       )}
@@ -294,9 +303,17 @@ export default function TranslationWorkspace({
           </div>
         )}
 
-        {activeJob?.error_code && (
-          <p role="status" className="status error">{translationErrorLabel(activeJob)}</p>
-        )}
+        {(() => {
+          if (!activeJob) return null;
+          const fallbackNotice = translationFallbackNotice(activeJob);
+          if (fallbackNotice && activeJob.status !== "failed") {
+            return <p role="status" className="status">{fallbackNotice}</p>;
+          }
+          if (activeJob.error_code) {
+            return <p role="status" className="status error">{translationErrorLabel(activeJob)}</p>;
+          }
+          return null;
+        })()}
 
         <div className="tr-filters">
           <div className="lib-filter-group" role="group" aria-label="Lọc trạng thái chương">

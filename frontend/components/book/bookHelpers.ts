@@ -78,6 +78,29 @@ export const statusName = (status: string): string =>
     budget_exhausted: "Đã hết hạn mức",
   }[status] || "Cần kiểm tra trạng thái");
 
+export function translationFallbackNotice(job: TranslationJob): string | null {
+  const switchedToOllama =
+    job.provider === "ollama" &&
+    Boolean(job.provider_history?.some((seg) => seg.provider === "gemini"));
+  if (!switchedToOllama) return null;
+  const ollamaSeg = [...(job.provider_history || [])]
+    .reverse()
+    .find((seg) => seg.provider === "ollama");
+  const reason = job.error_code || (ollamaSeg as { reason?: string } | undefined)?.reason || "";
+  const reasonText =
+    ({
+      rate_limit: "Gemini đang giới hạn tốc độ yêu cầu",
+      quota_exhausted: "Gemini đã hết hạn mức hiện tại",
+      provider_unavailable: "Gemini tạm thời không phản hồi (lỗi dịch vụ)",
+      timeout_or_connection: "Kết nối tới Gemini bị gián đoạn",
+      provider_rejected: "Mô hình Gemini hiện không khả dụng hoặc từ chối yêu cầu",
+    } as Record<string, string>)[reason] || "Gemini gặp sự cố tạm thời";
+  if (job.status === "completed") {
+    return `${reasonText}, nên hệ thống đã tự động chuyển sang Ollama (${job.model}) và dịch hoàn tất.`;
+  }
+  return `${reasonText}, nên hệ thống đã tự động chuyển sang Ollama (${job.model}) để tiếp tục dịch.`;
+}
+
 export function translationErrorLabel(job: TranslationJob): string {
   const detail = job.error_detail;
   if (detail === "locked_term_missing" || job.error_code === "locked_term_missing") {

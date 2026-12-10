@@ -14,6 +14,15 @@ from app.models import Book, TranslationJob
 from app.models.translation import TranslationFallbackProposal, TranslationProviderSegment
 
 ELIGIBLE = {"rate_limit", "quota_exhausted", "provider_unavailable", "timeout_or_connection"}
+AUTO_ELIGIBLE = ELIGIBLE | {"provider_rejected"}
+
+
+def auto_fallback_enabled() -> bool:
+    return os.getenv("AUTO_FALLBACK_TO_OLLAMA", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def ollama_fallback_model() -> str:
+    return os.getenv("OLLAMA_FALLBACK_MODEL", os.getenv("LLM_MODEL", "qwen2.5:3b"))
 
 
 def _utc(value):
@@ -35,6 +44,58 @@ def propose(db: Session, job: TranslationJob, reason: str) -> None:
         source_hash=job.source_hash, reason=reason, status="pending",
         expires_at=db.scalar(select(func.now())) + timedelta(hours=24)))
     job.status = "awaiting_fallback_approval"
+
+
+def auto_switch_to_ollama(db: Session, job: TranslationJob, reason: str, target_model: str | None = None) -> bool:
+    """Automatically switch a failing Gemini job to local Ollama and continue queued execution."""
+    if job.provider != "gemini" or reason not in AUTO_ELIGIBLE:
+        return False
+    now = db.scalar(select(func.now()))
+    model = target_model or ollama_fallback_model()
+    existing = db.scalar(
+        select(TranslationFallbackProposal).where(
+            TranslationFallbackProposal.job_id == job.id,
+            TranslationFallbackProposal.execution_generation == job.execution_generation,
+        )
+    )
+    if existing is None:
+        db.add(
+            TranslationFallbackProposal(
+                job_id=job.id,
+                execution_generation=job.execution_generation,
+                from_provider=job.provider,
+                from_model=job.model,
+                to_provider="ollama",
+                to_model=model,
+                source_hash=job.source_hash,
+                reason=reason,
+                status="approved",
+                expires_at=now + timedelta(hours=24),
+                decided_at=now,
+            )
+        )
+    elif existing.status == "pending":
+        existing.status = "approved"
+        existing.decided_at = now
+    job.lease_token = None
+    job.lease_expires_at = None
+    job.execution_generation += 1
+    job.provider = "ollama"
+    job.model = model
+    job.status = "queued"
+    job.desired_state = "run"
+    job.next_attempt_at = None
+    job.error_code = reason
+    db.add(
+        TranslationProviderSegment(
+            job_id=job.id,
+            generation=job.execution_generation,
+            provider=job.provider,
+            model=job.model,
+            reason=reason,
+        )
+    )
+    return True
 
 
 def ollama_ready(model: str) -> bool:

@@ -17,7 +17,14 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.models import (Book, Chapter, SourceUnit, TranslationAttempt, TranslationJob,
                         TranslationProposal, TranslationRevision, TranslationRun, TranslationStaleUnit)
 from app.models.translation import TranslationUsageAccount
-from app.services.translation_handoff import propose
+from app.services.translation_handoff import (
+    AUTO_ELIGIBLE,
+    auto_fallback_enabled,
+    auto_switch_to_ollama,
+    ollama_fallback_model,
+    ollama_ready,
+    propose,
+)
 from app.services.chapter_translation import MAX_CONTEXT_CHARS, digest, memory_for, source_text
 from app.services.source_access import chapter_text
 from app.services.translation import ProviderOutputError, generate_recap, translate_units
@@ -267,6 +274,8 @@ def fail_attempt(factory: sessionmaker, job_id: str, token: str, attempt_id: str
     code, retryable = _classify(exc)
     if batch_size > 1 and isinstance(exc, HTTPException) and exc.status_code in (400, 413, 422):
         code, retryable = "batch_incompatible", True
+    fallback_model = ollama_fallback_model()
+    can_auto_fallback = auto_fallback_enabled() and code in AUTO_ELIGIBLE and ollama_ready(fallback_model)
     with factory() as db:
         job = owns(db, job_id, token)
         if job is None:
@@ -277,6 +286,12 @@ def fail_attempt(factory: sessionmaker, job_id: str, token: str, attempt_id: str
         attempt.error_code = code
         attempt.error_detail = exc.code if isinstance(exc, ProviderOutputError) else None
         attempt.finished_at = db_now(db)
+        job.error_detail = attempt.error_detail
+        if job.provider == "gemini" and can_auto_fallback and auto_switch_to_ollama(
+            db, job, code, target_model=fallback_model
+        ):
+            db.commit()
+            return
         if code in {"invalid_output", "batch_incompatible"} and batch_size > 1:
             job.max_batch_units = max(1, batch_size // 2)
             job.status = "queued"
@@ -289,7 +304,6 @@ def fail_attempt(factory: sessionmaker, job_id: str, token: str, attempt_id: str
             if code == "rate_limit":
                 job.next_attempt_at = db_now(db) + timedelta(seconds=_retry_delay(exc, attempt.retry_count))
         job.error_code = code
-        job.error_detail = attempt.error_detail
         if job.status == "failed":
             propose(db, job, code)
         job.lease_token = None
