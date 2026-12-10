@@ -275,7 +275,7 @@ def generate_answer_ollama(question: str, context: str) -> AnswerDraft:
             options={
                 "temperature": 0,
                 "num_ctx": int(os.getenv("OLLAMA_RAG_NUM_CTX", "8192")),
-                "num_predict": 700,
+                "num_predict": 1024,
             },
         )
         if getattr(response, "done_reason", None) == "length":
@@ -498,6 +498,7 @@ def ask_book(
 
     seen_prompt_texts: set[str] = set()
     prompt_texts: dict[str, str] = {}
+    translated_flags: dict[str, bool] = {}
     for source_id, item in sources.items():
         loc = item.get("source_locator") or {}
         page_label = f" | Page: {loc['page']}" if loc.get("page") else ""
@@ -506,9 +507,11 @@ def ask_book(
         if translated_parts:
             raw_prompt_text = "\n\n".join(translated_parts)
             text_label = "Vietnamese Translation"
+            translated_flags[source_id] = True
         else:
             raw_prompt_text = item["text"]
             text_label = "Text"
+            translated_flags[source_id] = False
         # Bound each excerpt so overlapping multi-unit chunks do not blow past the model's context window.
         prompt_text = raw_prompt_text[:1600].strip()
         if prompt_text in seen_prompt_texts and len(sources) > 1:
@@ -590,6 +593,19 @@ def ask_book(
         item["evidence_start"] = ev["evidence_start"]
         item["evidence_end"] = ev["evidence_end"]
         item["precision"] = ev["precision"]
+        if translated_flags.get(source_id) and prompt_texts.get(source_id):
+            trans_ev = _extract_evidence_span(
+                prompt_texts[source_id],
+                draft.answer,
+                question,
+                prompt_text=prompt_texts[source_id],
+                source_start=None,
+            )
+            item["translated_excerpt"] = trans_ev["excerpt"]
+            item["translated_evidence_text"] = trans_ev["evidence_text"]
+        else:
+            item["translated_excerpt"] = None
+            item["translated_evidence_text"] = None
         dedup_key = (
             item.get("book_id"),
             item.get("chapter_id"),

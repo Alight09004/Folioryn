@@ -325,7 +325,18 @@ export default function ChatWorkspace({
                           Open in Reader
                         </a>
                       </div>
-                      <p className="chat-source-text">{renderHighlightedExcerpt(displayExcerpt, hit.evidence_text)}</p>
+                      {hit.translated_excerpt ? (
+                        <>
+                          <p className="chat-source-text">
+                            {renderHighlightedExcerpt(hit.translated_excerpt, hit.translated_evidence_text || undefined)}
+                          </p>
+                          <p className="small muted" style={{ marginTop: 6, marginBottom: 0 }}>
+                            Nguyên tác: {displayExcerpt}
+                          </p>
+                        </>
+                      ) : (
+                        <p className="chat-source-text">{renderHighlightedExcerpt(displayExcerpt, hit.evidence_text)}</p>
+                      )}
                     </div>
                   );
                 })

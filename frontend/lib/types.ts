@@ -79,6 +79,7 @@ export type SearchHit = {
   chapter_id: string | null; source_unit_ids: string[]; source_locator: Record<string, unknown> | null;
   source_start?: number | null; source_end?: number | null; canonical_version?: string | null;
   excerpt?: string; evidence_text?: string;
+  translated_excerpt?: string | null; translated_evidence_text?: string | null;
   evidence_start?: number | null; evidence_end?: number | null;
   precision?: "span" | "sentence" | "page";
 };

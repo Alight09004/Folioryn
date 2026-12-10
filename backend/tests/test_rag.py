@@ -188,3 +188,4 @@ def test_ask_book_uses_translated_text_for_llm_and_keeps_original_citations(monk
     assert "Thỏ và Rùa vào một ngày mùa xuân ấm áp." in seen_contexts[0]
     assert "토끼와 거북이" not in seen_contexts[0]
     assert result["citations"][0]["text"] == "토끼와 거북이 어느 따뜻한 봄날."
+    assert result["citations"][0]["translated_excerpt"] == "Thỏ và Rùa vào một ngày mùa xuân ấm áp."
