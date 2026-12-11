@@ -74,6 +74,7 @@ class Book(Base):
     original_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     normalized_storage_key: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     normalized_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    cover_storage_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     canonical_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
     source_language: Mapped[str | None] = mapped_column(String(40), nullable=True)
     extraction_status: Mapped[str | None] = mapped_column(String(30), nullable=True)
@@ -139,6 +140,7 @@ class Book(Base):
             "original_sha256": self.original_sha256,
             "normalized_sha256": self.normalized_sha256,
             "canonical_version": self.canonical_version,
+            "cover_storage_key": self.cover_storage_key,
             "source_language": self.source_language,
             "extraction_status": self.extraction_status,
             "size_bytes": self.size_bytes,

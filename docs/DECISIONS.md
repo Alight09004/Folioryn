@@ -20,3 +20,10 @@
 | Confirmed for development, 2026-12-08 | Keep immutable source candidates and require explicit owner-authorized activation | No automatic Maurice promotion; preserve historic source, revisions and citations. Active search is version-filtered. |
 | Confirmed for development, 2026-12-08 | Pin each new translation job to canonical source version as well as content hash | Two structures can share identical text hashes; migration 0013 backfills uniquely identifiable historical jobs and fences ambiguous ones. |
 | Open | Quality threshold for promoting real reprocessed books and manual review UI | Synthetic and one real 56-page structure comparison do not prove general reading-order or paragraph fidelity. |
+
+| Status | Decision | Rationale |
+| --- | --- | --- |
+| Confirmed for development, 2026-12-12 | Keep the native/Tesseract fast path and run Docling only on selected review pages in a separate runtime | The measured layout page cost exceeds routine native extraction; layout labels and geometry are useful evidence but cannot certify recognition accuracy. |
+| Confirmed for development, 2026-12-12 | Keep Surya model weights out of the MIT-covered default installation | Code is Apache-2.0 but model weights carry modified OpenRAIL-M terms and were not benchmarked here. A disabled loopback adapter allows a separately licensed evaluation. |
+| Confirmed for development, 2026-12-12 | Refuse both review continuation paths when source integrity remains unresolved | A human reason alone cannot repair missing narrative or an uncertain page; page corrections are immutable and tied to the exact artifact. |
+| Open | Alice candidate activation, human ground truth, CJK, Docker sizing and browser review verification | Twelve chapter boundaries in a read-only replay do not prove complete prose or acceptable resource use. |

@@ -17,6 +17,8 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.models import Book, Chapter, DocumentBlock, IngestionJob, RetrievalChunk, SourceUnit, ExtractionRun, ExtractionPage, SourceVersion
 from app.services.ingestion_index import upsert_batch, verify_ids
 from app.services.document_structure import STRUCTURE_VERSION
+from app.services.document_quality import classify_page_role
+from app.services.document_warnings import classify_warning
 from app.services.normalization import build
 from app.services.parsers.base import Extraction, ExtractionError, ParsedBlock, sniff
 from app.services.source_language import detect_source_language, ocr_languages_for_code
@@ -45,9 +47,14 @@ def _pdf_checkpointed(factory: sessionmaker, job_id: str, token: str, path: Path
         total = len(native.pages)
         if not 0 < total <= MAX_PDF_PAGES:
             raise ExtractionError("resource_limit", "PDF page count exceeds the configured limit")
-        config_hash = hashlib.sha256(json.dumps({"engine": "tesseract5-pdfium2-v6",
+        layout_engine = os.getenv("DOCUMENT_LAYOUT_ENGINE", "off").lower()
+        if layout_engine not in {"off", "docling", "surya"}:
+            raise ExtractionError("configuration_error", "Unknown optional layout engine")
+        config_hash = hashlib.sha256(json.dumps({"engine": "tesseract5-pdfium2-v7",
             "dpi": os.getenv("OCR_RENDER_DPI", "180"),
-            "min_conf": os.getenv("OCR_MIN_MEAN_CONFIDENCE", "45")}, sort_keys=True).encode()).hexdigest()
+            "min_conf": os.getenv("OCR_MIN_MEAN_CONFIDENCE", "45"),
+            "layout_engine": layout_engine,
+            "layout_runtime": os.getenv("DOCUMENT_LAYOUT_VERSION", "none")}, sort_keys=True).encode()).hexdigest()
         with factory() as db:
             job = owns(db, job_id, token)
             if not job:
@@ -58,7 +65,7 @@ def _pdf_checkpointed(factory: sessionmaker, job_id: str, token: str, path: Path
             if not run:
                 run = ExtractionRun(id=str(uuid.uuid4()), job_id=job_id, book_id=book_id,
                     owner_id=book_owner, source_sha256=source_hash,
-                    engine_version="tesseract5-pdfium2-v6", config_hash=config_hash,
+                    engine_version="tesseract5-pdfium2-v7", config_hash=config_hash,
                     status="processing", expected_pages=total)
                 db.add(run)
             elif run.expected_pages != total or run.book_id != book_id or run.owner_id != book_owner:
@@ -116,10 +123,47 @@ def _pdf_checkpointed(factory: sessionmaker, job_id: str, token: str, path: Path
                             detected = selected
                 continue
             renew(factory, job_id, token)
+            page_started = time.perf_counter()
             try:
                 result = extract_page(page, rendered, page_number, language)
             finally:
                 page.close()
+            extraction_seconds = round(time.perf_counter() - page_started, 4)
+            layout = None
+            layout_seconds = 0.0
+            if result.needs_review and layout_engine != "off":
+                from app.services.advanced_layout import LayoutUnavailable, analyze_page
+                renew(factory, job_id, token)
+                layout_started = time.perf_counter()
+                try:
+                    layout = analyze_page(path, page_number, layout_engine)
+                except LayoutUnavailable:
+                    result.warnings.append(f"optional_layout_unavailable_page:{page_number}")
+                layout_seconds = round(time.perf_counter() - layout_started, 4)
+                if layout:
+                    from app.services.document_quality import assess_text, text_agreement
+                    visible = [region for region in layout["regions"] if region.get("text", "").strip()]
+                    layout_text = " ".join(region["text"] for region in visible)
+                    if (not layout_text and not result.blocks and
+                            any(region["label"] == "picture" for region in layout["regions"])):
+                        result.method = "illustration"
+                        result.needs_review = False
+                        result.warnings = [w for w in result.warnings if not w.startswith("unverified_image_page:")]
+                        result.warnings.append(f"illustration_page:{page_number}")
+                    elif len(layout_text) >= 80 and assess_text(layout_text).score >= 0.65:
+                        candidates = [(text_agreement(block.text, layout_text), block)
+                                      for block in result.blocks]
+                        if candidates:
+                            agreement, best = max(candidates, key=lambda item: item[0])
+                            if agreement >= 0.72 and assess_text(best.text).score >= 0.65:
+                                result.blocks = [best]
+                                result.method = best.locator.get("extraction_method", "native")
+                                # Docling with OCR disabled observes the same embedded
+                                # text layer; agreement resolves overlap, not accuracy.
+                                result.needs_review = True
+                                result.warnings = [w for w in result.warnings if not w.startswith((
+                                    "hybrid_reading_order_review_page:", "overlapping_text_layers_page:"))]
+                                result.warnings.append(f"layout_agreement_recovered_page:{page_number}")
             running_chars += sum(len(block.text) for block in result.blocks)
             if running_chars > MAX_CHARS:
                 raise ExtractionError("resource_limit", "PDF extracted text exceeds the configured limit")
@@ -133,7 +177,18 @@ def _pdf_checkpointed(factory: sessionmaker, job_id: str, token: str, path: Path
                         detected = selected
             artifact = json.dumps({"blocks": [{"text": b.text, "kind": b.kind,
                   "locator": b.locator, "formatting": b.formatting} for b in result.blocks],
-                  "warnings": result.warnings, "needs_review": result.needs_review},
+                  "source_sha256": source_hash, "config_hash": config_hash,
+                  "page": page_number, "selected_method": result.method,
+                  "page_role": classify_page_role(result.method, result.blocks),
+                  "warnings": result.warnings, "needs_review": result.needs_review,
+                  "warning_records": [{**classify_warning(warning),
+                      "engine": layout_engine if warning.startswith(("layout_", "optional_layout_")) else result.method,
+                      "source_sha256": source_hash,
+                      "config_hash": config_hash} for warning in result.warnings],
+                  "candidates": result.candidates,
+                  "layout": layout,
+                  "timings": {"extraction_seconds": extraction_seconds,
+                              "layout_seconds": layout_seconds}},
                   ensure_ascii=False).encode("utf-8")
             if len(artifact) > 2 * 1024 * 1024:
                 raise ExtractionError("resource_limit", "PDF page extraction artifact exceeds its budget")
@@ -164,6 +219,7 @@ def _pdf_checkpointed(factory: sessionmaker, job_id: str, token: str, path: Path
             if len(pages) != total or any(p.page_number != i for i, p in enumerate(pages, 1)):
                 raise ExtractionError("incomplete_document", "PDF page checkpoints have a gap")
         blocks, warnings = [], []
+        layout_headings = []
         needs_review = False
         for entry in pages:
             data = download_limited(entry.artifact_key, 2 * 1024 * 1024)
@@ -173,6 +229,11 @@ def _pdf_checkpointed(factory: sessionmaker, job_id: str, token: str, path: Path
             blocks.extend(ParsedBlock(**item) for item in record["blocks"])
             warnings.extend(record["warnings"])
             needs_review |= record["needs_review"]
+            for region in (record.get("layout") or {}).get("regions", []):
+                if region.get("label") in {"section_header", "title"} and region.get("text"):
+                    from app.services.document_structure import Heading
+                    layout_headings.append(Heading(region["text"], entry.page_number,
+                        "docling_layout", "medium"))
         if not blocks:
             raise ExtractionError("ocr_required", "No verified source text was recovered")
         with factory() as db:
@@ -187,10 +248,7 @@ def _pdf_checkpointed(factory: sessionmaker, job_id: str, token: str, path: Path
         outline, outline_warnings = pdf_outline(path)
         structured = structure_pdf(Extraction(blocks, total, len(pages),
             warnings + outline_warnings, needs_review,
-            pipeline_fingerprint=fingerprint), outline, pdf_paragraph_breaks(path))
-        if any(w.startswith(("cover_ocr_requires_source_review", "paragraph_geometry_unverified"))
-            for w in structured.warnings):
-            structured.needs_review = True
+            pipeline_fingerprint=fingerprint), outline, pdf_paragraph_breaks(path), layout_headings)
         return structured
     finally:
         native.close()

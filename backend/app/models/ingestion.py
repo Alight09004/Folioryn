@@ -73,6 +73,21 @@ class ExtractionPage(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 
+class ExtractionReviewDecision(Base):
+    """Append-only human correction tied to an immutable page artifact."""
+    __tablename__ = "extraction_review_decisions"
+    __table_args__ = (Index("ix_extraction_review_page", "run_id", "page_number", "created_at"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    run_id: Mapped[str] = mapped_column(ForeignKey("extraction_runs.id"), nullable=False)
+    owner_id: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False)
+    page_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    artifact_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    corrected_key: Mapped[str] = mapped_column(Text, nullable=False)
+    corrected_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    reason: Mapped[str] = mapped_column(String(500), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
 class DocumentBlock(Base):
     __tablename__ = "document_blocks"
     __table_args__ = (UniqueConstraint("book_id", "canonical_version", "ordinal"),)

@@ -398,3 +398,73 @@ def test_user_settings_export_and_account_deletion(workspace, monkeypatch):
     assert deleted_vectors == [book_id]
     with factory() as db:
         assert db.get(Book, book_id) is None
+
+
+def test_book_cover_upload_get_delete_and_ownership(workspace, monkeypatch):
+    from app.routers import storage as storage_router
+
+    alice, bob, _, _ = workspace
+    book_id = alice.post("/storage/upload", files={"file": ("cover-test.txt", b"Chapter 1\nHi.")},
+                         headers=MUTATION).json()["book"]["id"]
+
+    covers: dict[str, bytes] = {}
+    monkeypatch.setattr(storage_router, "upload_file", lambda file_bytes, key, content_type=None: covers.__setitem__(key, file_bytes))
+    monkeypatch.setattr(storage_router, "download_file", lambda key: covers[key])
+    monkeypatch.setattr(storage_router, "delete_file", lambda key: covers.pop(key, None))
+
+    # Non-image payload rejected
+    bad = alice.post(
+        f"/storage/books/{book_id}/cover",
+        files={"file": ("bad.svg", b"<svg></svg>", "image/svg+xml")},
+        headers=MUTATION,
+    )
+    assert bad.status_code == 400
+
+    # Valid PNG accepted, readable by owner, blocked for other user
+    png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+    uploaded = alice.post(
+        f"/storage/books/{book_id}/cover",
+        files={"file": ("cover.png", png_bytes, "image/png")},
+        headers=MUTATION,
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    assert uploaded.json()["cover_url"]
+
+    got = alice.get(f"/storage/books/{book_id}/cover")
+    assert got.status_code == 200
+    assert got.headers["content-type"].startswith("image/png")
+    assert got.content == png_bytes
+
+    assert bob.get(f"/storage/books/{book_id}/cover").status_code in (403, 404)
+    assert bob.post(
+        f"/storage/books/{book_id}/cover",
+        files={"file": ("cover.png", png_bytes, "image/png")},
+        headers=MUTATION,
+    ).status_code in (403, 404)
+
+    removed = alice.delete(f"/storage/books/{book_id}/cover", headers=MUTATION)
+    assert removed.status_code == 200
+    assert removed.json()["cover_url"] is None
+    assert alice.get(f"/storage/books/{book_id}/cover").status_code == 404
+
+
+def test_conversation_rename_and_delete_ownership(workspace):
+    alice, bob, _, _ = workspace
+    book_id = alice.post("/storage/upload", files={"file": ("conv.txt", b"Chapter 1\nHi.")},
+                         headers=MUTATION).json()["book"]["id"]
+    conv_id = alice.post("/chat/conversations", json={"book_id": book_id, "title": "Initial"},
+                         headers=MUTATION).json()["id"]
+
+    assert bob.patch(f"/chat/conversations/{conv_id}", json={"title": "Hacked"}, headers=MUTATION).status_code == 404
+    assert bob.delete(f"/chat/conversations/{conv_id}", headers=MUTATION).status_code == 404
+
+    assert alice.patch(f"/chat/conversations/{conv_id}", json={"title": "   "}, headers=MUTATION).status_code == 422
+    renamed = alice.patch(f"/chat/conversations/{conv_id}", json={"title": "Renamed Chat"}, headers=MUTATION)
+    assert renamed.status_code == 200
+    assert renamed.json()["title"] == "Renamed Chat"
+
+    listed = alice.get(f"/chat/conversations?book_id={book_id}").json()
+    assert [c["title"] for c in listed] == ["Renamed Chat"]
+
+    assert alice.delete(f"/chat/conversations/{conv_id}", headers=MUTATION).status_code == 204
+    assert alice.get(f"/chat/conversations?book_id={book_id}").json() == []

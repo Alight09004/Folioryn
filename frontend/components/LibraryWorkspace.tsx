@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import WorkspaceSidebar from "@/components/WorkspaceSidebar";
+import LibraryGuideTour from "@/components/LibraryGuideTour";
 import { api, ApiError } from "@/lib/api";
 import type { Book, IngestionJob, Profile } from "@/lib/types";
 
@@ -82,7 +83,11 @@ export default function LibraryWorkspace() {
   const [editTitle, setEditTitle] = useState("");
   const [editAuthor, setEditAuthor] = useState("");
   const [deletingBook, setDeletingBook] = useState<Book | null>(null);
+  const [coverModalBook, setCoverModalBook] = useState<Book | null>(null);
+  const [coverFile, setCoverFile] = useState<File | null>(null);
+  const [coverPreviewUrl, setCoverPreviewUrl] = useState<string | null>(null);
   const [modalBusy, setModalBusy] = useState(false);
+  const [tourOpen, setTourOpen] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -123,6 +128,7 @@ export default function LibraryWorkspace() {
         setOpenMenuId(null);
         setEditingBook(null);
         setDeletingBook(null);
+        setCoverModalBook(null);
       }
     }
     window.addEventListener("keydown", onKeyDown);
@@ -156,6 +162,11 @@ export default function LibraryWorkspace() {
   async function upload(event: FormEvent) {
     event.preventDefault();
     if (!file) return;
+    if (file.size > 25 * 1024 * 1024) {
+      const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
+      setError(`Tệp "${file.name}" nặng ${sizeMb} MB, vượt quá giới hạn tải lên tối đa 25 MB.`);
+      return;
+    }
     setBusy(true);
     setError("");
     try {
@@ -183,6 +194,43 @@ export default function LibraryWorkspace() {
     }
   }
 
+  useEffect(() => {
+    if (loading || !profile || books.length > 0 || offset > 0) return;
+    const storageKey = `folioryn_library_tour_v1:${profile.id}`;
+    try {
+      if (window.localStorage.getItem(storageKey) !== "seen") {
+        setTourOpen(true);
+      }
+    } catch {
+      setTourOpen(true);
+    }
+  }, [loading, profile, books.length, offset]);
+
+  function markTourSeen() {
+    if (!profile) return;
+    try {
+      window.localStorage.setItem(`folioryn_library_tour_v1:${profile.id}`, "seen");
+    } catch {
+      // Ignore storage quota errors in restricted browsers.
+    }
+  }
+
+  function closeTour() {
+    markTourSeen();
+    setTourOpen(false);
+  }
+
+  function finishTour() {
+    markTourSeen();
+    setTourOpen(false);
+    focusUpload();
+  }
+
+  function openTourManual() {
+    setShowUpload(true);
+    setTourOpen(true);
+  }
+
   function focusUpload() {
     setShowUpload(true);
     setTimeout(() => {
@@ -204,6 +252,75 @@ export default function LibraryWorkspace() {
     setEditingBook(book);
     setEditTitle(book.title || book.filename);
     setEditAuthor(book.author || "");
+  }
+
+  function openCoverModal(book: Book) {
+    setOpenMenuId(null);
+    if (coverPreviewUrl) URL.revokeObjectURL(coverPreviewUrl);
+    setCoverPreviewUrl(null);
+    setCoverFile(null);
+    setCoverModalBook(book);
+  }
+
+  function closeCoverModal() {
+    if (coverPreviewUrl) URL.revokeObjectURL(coverPreviewUrl);
+    setCoverPreviewUrl(null);
+    setCoverFile(null);
+    setCoverModalBook(null);
+  }
+
+  function onSelectCoverFile(selected: File | null) {
+    if (coverPreviewUrl) URL.revokeObjectURL(coverPreviewUrl);
+    if (!selected) {
+      setCoverFile(null);
+      setCoverPreviewUrl(null);
+      return;
+    }
+    if (selected.size > 5 * 1024 * 1024) {
+      setError("Ảnh bìa vượt quá giới hạn 5 MB.");
+      return;
+    }
+    setError("");
+    setCoverFile(selected);
+    setCoverPreviewUrl(URL.createObjectURL(selected));
+  }
+
+  async function saveBookCover(event: FormEvent) {
+    event.preventDefault();
+    if (!coverModalBook || !coverFile) return;
+    setModalBusy(true);
+    setError("");
+    try {
+      const body = new FormData();
+      body.set("file", coverFile);
+      const updated = await api<Book>(`/storage/books/${coverModalBook.id}/cover`, {
+        method: "POST",
+        body,
+      });
+      setBooks(current => current.map(item => (item.id === updated.id ? updated : item)));
+      closeCoverModal();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Không thể cập nhật ảnh bìa sách.");
+    } finally {
+      setModalBusy(false);
+    }
+  }
+
+  async function removeBookCover() {
+    if (!coverModalBook) return;
+    setModalBusy(true);
+    setError("");
+    try {
+      const updated = await api<Book>(`/storage/books/${coverModalBook.id}/cover`, {
+        method: "DELETE",
+      });
+      setBooks(current => current.map(item => (item.id === updated.id ? updated : item)));
+      closeCoverModal();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Không thể xóa ảnh bìa sách.");
+    } finally {
+      setModalBusy(false);
+    }
   }
 
   async function saveBookDetails(event: FormEvent) {
@@ -269,6 +386,8 @@ export default function LibraryWorkspace() {
         profile={profile}
         books={books}
         conversations={conversations}
+        onRenameConversation={(id, title) => setConversations(cur => cur.map(c => (c.id === id ? { ...c, title } : c)))}
+        onDeleteConversation={id => setConversations(cur => cur.filter(c => c.id !== id))}
         onNewChat={() => router.push(activeBook ? `/books/${activeBook.id}?tab=chat` : "/library#upload")}
         onUpload={focusUpload}
         onSearchWorkspace={focusSearch}
@@ -286,22 +405,27 @@ export default function LibraryWorkspace() {
                 : `${books.length} sách · ${Math.max(1, languageCodes.length)} ngôn ngữ`}
             </span>
           </div>
-          <button type="button" onClick={focusUpload} className="button">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-              <polyline points="14 2 14 8 20 8" />
-              <line x1="12" y1="18" x2="12" y2="12" />
-              <polyline points="9 15 12 12 15 15" />
-            </svg>
-            <span>Tải sách lên</span>
-          </button>
+          <div data-tour="topbar-actions" style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <button type="button" onClick={openTourManual} className="button quiet compact">
+              Hướng dẫn sử dụng Folioryn
+            </button>
+            <button type="button" onClick={focusUpload} className="button">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                <polyline points="14 2 14 8 20 8" />
+                <line x1="12" y1="18" x2="12" y2="12" />
+                <polyline points="9 15 12 12 15 15" />
+              </svg>
+              <span>Tải sách lên</span>
+            </button>
+          </div>
         </header>
 
         <div className="lib-content">
           {error && <p role="alert" className="status error">{error}</p>}
 
           {(showUpload || (books.length === 0 && offset === 0 && !loading)) && (
-            <section id="upload" className="lib-upload-drawer" aria-label="Tải sách lên">
+            <section id="upload" data-tour="upload-zone" className="lib-upload-drawer" aria-label="Tải sách lên">
               <div className="lib-upload-panel-head">
                 <div>
                   <p className="eyebrow">Thêm vào kệ sách</p>
@@ -330,7 +454,7 @@ export default function LibraryWorkspace() {
                   </button>
                 </div>
                 <p className="small muted" style={{ marginTop: 14, marginBottom: 0 }}>
-                  Tối đa 25 MB. Trang scan sẽ được nhận dạng chữ cục bộ khi có thể và có thể cần kiểm tra lại. Quá trình xử lý tiếp tục trong ingestion worker.
+                  Tối đa 25 MB. Trang scan sẽ được nhận dạng chữ cục bộ khi có thể và có thể cần kiểm tra lại.
                 </p>
               </form>
             </section>
@@ -364,9 +488,15 @@ export default function LibraryWorkspace() {
                     const cover = coverTone(book.source_language);
                     return (
                       <article key={book.id} className="lib-recent-card">
-                        <div className={`lib-cover-sm lib-cover-${cover}`} aria-hidden="true">
-                          <span>{(book.source_language || "TXT").toUpperCase()}</span>
-                          <strong>{book.title || book.filename}</strong>
+                        <div className={`lib-cover-sm lib-cover-${cover}${book.cover_url ? " lib-cover-has-img" : ""}`} aria-hidden="true">
+                          {book.cover_url ? (
+                            <img src={book.cover_url} alt="" className="lib-cover-img" />
+                          ) : (
+                            <>
+                              <span>{(book.source_language || "TXT").toUpperCase()}</span>
+                              <strong>{book.title || book.filename}</strong>
+                            </>
+                          )}
                         </div>
                         <div className="lib-recent-info">
                           <div className="lib-recent-head">
@@ -477,12 +607,18 @@ export default function LibraryWorkspace() {
                     return (
                       <article key={book.id} className="lib-card">
                         <div className="lib-card-top">
-                          <Link href={`/books/${book.id}`} className={`lib-cover-md lib-cover-${cover}`} aria-hidden="true">
-                            <span>{(book.source_language || "TXT").toUpperCase()}</span>
-                            <div>
-                              <strong>{book.title || book.filename}</strong>
-                              <small>{(book.source_format || "TXT").toUpperCase()}</small>
-                            </div>
+                          <Link href={`/books/${book.id}`} className={`lib-cover-md lib-cover-${cover}${book.cover_url ? " lib-cover-has-img" : ""}`} aria-hidden="true">
+                            {book.cover_url ? (
+                              <img src={book.cover_url} alt="" className="lib-cover-img" />
+                            ) : (
+                              <>
+                                <span>{(book.source_language || "TXT").toUpperCase()}</span>
+                                <div>
+                                  <strong>{book.title || book.filename}</strong>
+                                  <small>{(book.source_format || "TXT").toUpperCase()}</small>
+                                </div>
+                              </>
+                            )}
                           </Link>
                           <div className="lib-card-meta">
                             <div className="lib-card-actions-head">
@@ -579,6 +715,9 @@ export default function LibraryWorkspace() {
                             <button type="button" className="lib-card-menu-item" onClick={() => openEditModal(book)}>
                               Sửa thông tin sách
                             </button>
+                            <button type="button" className="lib-card-menu-item" onClick={() => openCoverModal(book)}>
+                              Sửa ảnh bìa
+                            </button>
                             <button
                               type="button"
                               className="lib-card-menu-item is-danger"
@@ -601,8 +740,12 @@ export default function LibraryWorkspace() {
                     return (
                       <Link key={book.id} href={`/books/${book.id}`} className="lib-list-row">
                         <div className="lib-list-main">
-                          <div className={`lib-cover-xs lib-cover-${cover}`} aria-hidden="true">
-                            <span>{(book.source_language || "TXT").toUpperCase()}</span>
+                          <div className={`lib-cover-xs lib-cover-${cover}${book.cover_url ? " lib-cover-has-img" : ""}`} aria-hidden="true">
+                            {book.cover_url ? (
+                              <img src={book.cover_url} alt="" className="lib-cover-img" />
+                            ) : (
+                              <span>{(book.source_language || "TXT").toUpperCase()}</span>
+                            )}
                           </div>
                           <div className="lib-list-text">
                             <h3>{book.title || book.filename}</h3>
@@ -716,6 +859,73 @@ export default function LibraryWorkspace() {
         </div>
       )}
 
+      {/* Edit Book Cover Modal */}
+      {coverModalBook && (
+        <div className="lib-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="edit-cover-title">
+          <div className="lib-modal">
+            <div className="lib-modal-head">
+              <h2 id="edit-cover-title">Sửa ảnh bìa sách</h2>
+              <button type="button" className="lib-icon-btn" aria-label="Đóng" onClick={closeCoverModal}>
+                ✕
+              </button>
+            </div>
+            <form onSubmit={saveBookCover}>
+              <div style={{ display: "flex", gap: 16, alignItems: "center", marginBottom: 16 }}>
+                <div
+                  className={`lib-cover-md lib-cover-${coverTone(coverModalBook.source_language)}${(coverPreviewUrl || coverModalBook.cover_url) ? " lib-cover-has-img" : ""}`}
+                  aria-hidden="true"
+                >
+                  {(coverPreviewUrl || coverModalBook.cover_url) ? (
+                    <img src={coverPreviewUrl || coverModalBook.cover_url || ""} alt="" className="lib-cover-img" />
+                  ) : (
+                    <>
+                      <span>{(coverModalBook.source_language || "TXT").toUpperCase()}</span>
+                      <div>
+                        <strong>{coverModalBook.title || coverModalBook.filename}</strong>
+                        <small>{(coverModalBook.source_format || "TXT").toUpperCase()}</small>
+                      </div>
+                    </>
+                  )}
+                </div>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <label htmlFor="book-cover-input" style={{ display: "block", marginBottom: 8, fontWeight: 500 }}>
+                    Chọn ảnh bìa mới (PNG, JPG, WebP)
+                  </label>
+                  <input
+                    id="book-cover-input"
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    onChange={e => onSelectCoverFile(e.target.files?.[0] || null)}
+                  />
+                  <p className="small muted" style={{ marginTop: 8, marginBottom: 0 }}>
+                    Tối đa 5 MB. Ảnh được lưu riêng tư trong tài khoản của bạn.
+                  </p>
+                </div>
+              </div>
+              <div className="lib-modal-actions">
+                {coverModalBook.cover_url && (
+                  <button
+                    type="button"
+                    className="button quiet"
+                    disabled={modalBusy}
+                    onClick={() => void removeBookCover()}
+                    style={{ marginRight: "auto" }}
+                  >
+                    Xóa ảnh bìa
+                  </button>
+                )}
+                <button type="button" className="button quiet" disabled={modalBusy} onClick={closeCoverModal}>
+                  Hủy
+                </button>
+                <button type="submit" className="button" disabled={modalBusy || !coverFile}>
+                  {modalBusy ? "Đang lưu…" : "Lưu ảnh bìa"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* Delete Book Confirmation Modal */}
       {deletingBook && (
         <div className="lib-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="delete-book-title">
@@ -740,6 +950,8 @@ export default function LibraryWorkspace() {
           </div>
         </div>
       )}
+
+      <LibraryGuideTour open={tourOpen} onClose={closeTour} onFinish={finishTour} />
     </div>
   );
 }

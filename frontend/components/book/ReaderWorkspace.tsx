@@ -3,55 +3,10 @@
 import { FormEvent, ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import type { Chapter, ReaderHighlight, ReaderPage, UserPreferences } from "@/lib/types";
 import { TARGET_LANGUAGE, bcp47Lang, chapterRole, sourceLocation } from "@/components/book/bookHelpers";
+import { buildUnitAlignment, displayChapterHeading, type ReaderBlock } from "@/components/book/readerBlocks";
 
 type WordMarkStyle = "yellow" | "green" | "pink" | "underline";
 type WordMark = { id: string; text: string; style: WordMarkStyle };
-
-const TERMINAL_RE = /[.?!…”"’':—]$/;
-const ABBREV_END_RE = /\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|Mt|vs|etc|e\.g|i\.e|[A-Z])\.$/i;
-const CONTINUATION_START_RE = /^[a-zàáảãạăắằẳẵặâấầẩẫậđèéẻẽẹêếềểễệìíỉĩịòóỏõọôốồổỗộơớờởỡợùúủũụưứừửữựỳýỷỹỵ,;)\]]/;
-
-/** Merge erratic PDF line breaks into smooth, readable paragraphs while keeping true breaks. */
-function formatReaderParagraphs(raw: string): string[] {
-  const cleaned = raw.replace(/\r\n/g, "\n").trim();
-  if (!cleaned) return [];
-  const lines = cleaned.split("\n");
-  const paras: string[] = [];
-  let buf = "";
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i].replace(/[ \t]{2,}/g, " ").trim();
-    if (!line) {
-      if (!buf) continue;
-      // Look ahead: if next non-empty line clearly continues an unfinished sentence or follows an abbreviation (Mr., Dr.), keep merging!
-      let nextLine = "";
-      for (let j = i + 1; j < lines.length; j += 1) {
-        const candidate = lines[j].trim();
-        if (candidate) {
-          nextLine = candidate;
-          break;
-        }
-      }
-      if (nextLine && (ABBREV_END_RE.test(buf) || (!TERMINAL_RE.test(buf) && CONTINUATION_START_RE.test(nextLine)))) {
-        continue;
-      }
-      paras.push(buf);
-      buf = "";
-      continue;
-    }
-
-    if (!buf) {
-      buf = line;
-    } else if (ABBREV_END_RE.test(buf) || !TERMINAL_RE.test(buf) || CONTINUATION_START_RE.test(line)) {
-      buf = buf.endsWith("-") ? `${buf.slice(0, -1)}${line}` : `${buf} ${line}`;
-    } else {
-      paras.push(buf);
-      buf = line;
-    }
-  }
-  if (buf) paras.push(buf);
-  return paras.length > 0 ? paras : [cleaned];
-}
 
 function renderMarkedText(text: string, marks: WordMark[]): ReactNode {
   if (!marks.length) return text;
@@ -88,6 +43,8 @@ export type CitationBanner = {
   chapter_id: string;
   unit_id: string;
   ordinal: number;
+  evidence_text?: string;
+  precision?: "span" | "sentence" | "page";
 };
 
 type ReaderWorkspaceProps = {
@@ -399,9 +356,15 @@ export default function ReaderWorkspace({
           <div className="reader-main-inner">
             {error && <p className="status error" role="alert">{error}</p>}
             {citation && (
-              <aside className="panel" aria-label="Verified source passage">
-                <p className="eyebrow">Verified source passage</p>
-                <blockquote className="reading-text">{citation.text}</blockquote>
+              <aside className="panel" aria-label="Source passage">
+                <p className="eyebrow">
+                  {citation.precision === "span" || citation.precision === "sentence"
+                    ? "Source passage"
+                    : "Source page"}
+                </p>
+                <blockquote className="reading-text">
+                  <mark className="chat-evidence-mark">{citation.evidence_text || citation.text}</mark>
+                </blockquote>
                 <p className="small muted" style={{ marginBottom: 0 }}>{sourceLocation(citation.locator)}</p>
               </aside>
             )}
@@ -411,13 +374,13 @@ export default function ReaderWorkspace({
               {readMode !== "vietnamese" && (
                 <div>
                   <span className="reader-col-label">{bookLangLabel} · Original</span>
-                  <h1>{currentChapter?.title || bookTitle}</h1>
+                  <h1>{displayChapterHeading(currentChapter?.title, bookTitle, chapters.length)}</h1>
                 </div>
               )}
               {readMode !== "original" && (
                 <div>
                   <span className="reader-col-label is-vi">Tiếng Việt · Translated</span>
-                  <h1>{currentChapter?.title || bookTitle}</h1>
+                  <h1>{displayChapterHeading(currentChapter?.title, bookTitle, chapters.length)}</h1>
                 </div>
               )}
             </div>
@@ -432,24 +395,16 @@ export default function ReaderWorkspace({
                 className={`reader-pairs reader-font-${readerFontSize}`}
               >
                 {reader.units.map(unit => {
-                  const isHighlighted = Boolean(highlights[unit.unit_id]);
+                  const isCitedUnit = Boolean(
+                    citation &&
+                      (citation.unit_id === unit.unit_id ||
+                        (citation.evidence_text && unit.original.includes(citation.evidence_text))),
+                  );
+                  const isUserHighlighted = Boolean(highlights[unit.unit_id]);
+                  const isHighlightedOrig = isUserHighlighted || isCitedUnit;
+                  const isHighlightedVi = isUserHighlighted;
                   const isSelected = selectedUnitId === unit.unit_id;
-                  const rawOrigParas = formatReaderParagraphs(unit.original);
-                  const rawTransParas = unit.translated
-                    ? formatReaderParagraphs(unit.translated)
-                    : ["— (Chưa có bản dịch)"];
-                  // In parallel mode, only split into sub-rows when both sides have matching paragraph counts;
-                  // otherwise keep the unit as one paired row so left and right never drift out of alignment.
-                  const canAlignSubRows =
-                    readMode !== "parallel" || rawOrigParas.length === rawTransParas.length;
-                  const origParas = canAlignSubRows ? rawOrigParas : [rawOrigParas.join(" ")];
-                  const transParas = canAlignSubRows ? rawTransParas : [rawTransParas.join(" ")];
-                  const rowCount =
-                    readMode === "parallel"
-                      ? origParas.length
-                      : readMode === "original"
-                      ? origParas.length
-                      : transParas.length;
+                  const alignment = buildUnitAlignment(unit.unit_id, unit.original, unit.translated, readMode);
 
                   const handleParaClick = () => {
                     const sel = window.getSelection();
@@ -457,50 +412,59 @@ export default function ReaderWorkspace({
                     setSelectedUnitId(isSelected ? null : unit.unit_id);
                   };
 
+                  const renderBlock = (block: ReaderBlock, side: "orig" | "vi") => {
+                    const activeHighlight = side === "orig" ? isHighlightedOrig : isHighlightedVi;
+                    const kindClass =
+                      block.kind === "heading"
+                        ? " is-heading"
+                        : block.kind === "dialogue"
+                        ? " is-dialogue"
+                        : "";
+                    const hlClass =
+                      activeHighlight || isSelected
+                        ? side === "orig"
+                          ? " is-highlighted-orig"
+                          : " is-highlighted-vi"
+                        : "";
+                    return (
+                      <p
+                        key={block.id}
+                        lang={side === "orig" ? bcp47Lang(sourceLanguage) : "vi"}
+                        data-block-kind={block.kind}
+                        onClick={handleParaClick}
+                        className={`reader-passage${kindClass}${hlClass}`}
+                      >
+                        {renderMarkedText(block.text, wordMarks)}
+                      </p>
+                    );
+                  };
+
                   return (
                     <div
                       key={unit.unit_id}
                       id={`unit-${unit.unit_id}`}
+                      data-alignment={alignment.alignedBy}
                       className="reader-unit-block"
                     >
-                      {Array.from({ length: rowCount }).map((_, pIdx) => {
-                        const origText = origParas[pIdx] || "";
-                        const transText = transParas[pIdx] || "";
-                        return (
-                          <div
-                            key={`${unit.unit_id}-${pIdx}`}
-                            className={`reader-pair${readMode !== "parallel" ? " is-single" : ""}`}
-                          >
-                            {readMode !== "vietnamese" && (
-                              <div className="reader-col">
-                                {origText && (
-                                  <p
-                                    lang={bcp47Lang(sourceLanguage)}
-                                    onClick={handleParaClick}
-                                    className={`reader-passage${isHighlighted || isSelected ? " is-highlighted-orig" : ""}`}
-                                  >
-                                    {renderMarkedText(origText, wordMarks)}
-                                  </p>
-                                )}
-                              </div>
-                            )}
-                            {readMode !== "original" && (
-                              <div className="reader-col">
-                                {transText && (
-                                  <p
-                                    onClick={handleParaClick}
-                                    className={`reader-passage${isHighlighted || isSelected ? " is-highlighted-vi" : ""}`}
-                                  >
-                                    {renderMarkedText(transText, wordMarks)}
-                                  </p>
-                                )}
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
+                      {alignment.rows.map(row => (
+                        <div
+                          key={row.key}
+                          className={`reader-pair${readMode !== "parallel" ? " is-single" : ""}`}
+                        >
+                          {readMode !== "vietnamese" && (
+                            <div className="reader-col">
+                              {row.origBlocks.map(block => renderBlock(block, "orig"))}
+                            </div>
+                          )}
+                          {readMode !== "original" && (
+                            <div className="reader-col">
+                              {row.transBlocks.map(block => renderBlock(block, "vi"))}
+                            </div>
+                          )}
+                        </div>
+                      ))}
 
-                      {(isSelected || isHighlighted) && (
+                      {(isSelected || isUserHighlighted || isCitedUnit) && (
                         <div className="reader-unit-actions">
                           <button
                             type="button"
@@ -519,7 +483,7 @@ export default function ReaderWorkspace({
                             onClick={() => void onToggleHighlight(unit.unit_id)}
                             className="reader-unit-btn"
                           >
-                            {isHighlighted ? "Bỏ đánh dấu đoạn" : "Đánh dấu đoạn"}
+                            {isUserHighlighted ? "Bỏ đánh dấu đoạn" : "Đánh dấu đoạn"}
                           </button>
                         </div>
                       )}

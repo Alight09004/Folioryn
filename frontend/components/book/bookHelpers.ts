@@ -8,6 +8,9 @@ export type ChatMessage = {
   content: string;
   citations?: SearchHit[];
   status?: string;
+  grounding_level?: "verified" | "evidence_linked" | "partial" | "insufficient";
+  locator_verified?: boolean;
+  claim_supported?: boolean | null;
 };
 
 export const sourceLocation = (locator: Record<string, unknown> | null | undefined): string => {
@@ -159,4 +162,12 @@ export function citationLabel(hit: SearchHit, index: number): string {
   }
   if (loc && typeof loc.page === "number") return `Trang ${loc.page}`;
   return `Nguồn ${index + 1}`;
+}
+
+export function citationDistinctLabel(hit: SearchHit, index: number, allHits: SearchHit[]): string {
+  const base = citationLabel(hit, index);
+  const sameCount = allHits.filter((item, idx) => citationLabel(item, idx) === base).length;
+  if (sameCount <= 1) return base;
+  const occurrence = allHits.slice(0, index + 1).filter((item, idx) => citationLabel(item, idx) === base).length;
+  return `${base} · Đoạn ${occurrence}`;
 }

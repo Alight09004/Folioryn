@@ -19,6 +19,7 @@ export type Book = {
   source_format: string | null; extraction_status: string | null;
   source_language: string | null;
   canonical_version?: string | null;
+  cover_url?: string | null;
   chapter_count: number; character_count: number; created_at: string;
   translation_progress?: number | null; translation_status?: string | null;
 };
@@ -77,7 +78,14 @@ export type SearchHit = {
   book_id: string; filename: string; text: string; score: number;
   chapter_id: string | null; source_unit_ids: string[]; source_locator: Record<string, unknown> | null;
   source_start?: number | null; source_end?: number | null; canonical_version?: string | null;
+  excerpt?: string; evidence_text?: string;
+  translated_excerpt?: string | null; translated_evidence_text?: string | null;
+  evidence_start?: number | null; evidence_end?: number | null;
+  precision?: "span" | "sentence" | "page";
 };
 export type ChatAnswer = {
   answer: string; status: string; citations: SearchHit[];
+  grounding_level?: "verified" | "evidence_linked" | "partial" | "insufficient";
+  locator_verified?: boolean;
+  claim_supported?: boolean | null;
 };

@@ -33,6 +33,12 @@ import type {
 } from "@/lib/types";
 
 type Conversation = { id: string; book_id: string; title: string };
+type ReviewSummary = {
+  review_eligible: boolean; coverage_verified: boolean; quality_state: string;
+  warning_groups: { code: string; severity: string; count: number; pages: number[] }[];
+  pages: { page: number; method: string; confidence: number | null; needs_review: boolean; correction_recorded: boolean }[];
+};
+type ReviewPage = { page: number; warnings: string[]; blocks: { text: string }[]; nontext_eligible: boolean };
 
 export default function BookWorkspace({ bookId }: { bookId: string }) {
   const router = useRouter();
@@ -46,6 +52,10 @@ export default function BookWorkspace({ bookId }: { bookId: string }) {
   const [tab, setTab] = useState<BookTab>(validTab);
   const [book, setBook] = useState<Book | null>(null);
   const [ingestion, setIngestion] = useState<IngestionJob | null>(null);
+  const [review, setReview] = useState<ReviewSummary | null>(null);
+  const [reviewPage, setReviewPage] = useState<ReviewPage | null>(null);
+  const [selectedReviewPage, setSelectedReviewPage] = useState<number | null>(null);
+  const [correctionText, setCorrectionText] = useState("");
   const [chapters, setChapters] = useState<Chapter[]>([]);
   const [chapterId, setChapterId] = useState("");
   const [reader, setReader] = useState<ReaderPage | null>(null);
@@ -126,6 +136,20 @@ export default function BookWorkspace({ bookId }: { bookId: string }) {
   }, [bookId, jobs, tab]);
 
   useEffect(() => { void refresh(); }, [refresh]);
+
+  useEffect(() => {
+    if (!ingestion || ingestion.status !== "needs_review") { setReview(null); return; }
+    api<ReviewSummary>(`/ingestion/jobs/${ingestion.id}/review`)
+      .then(value => { setReview(value); setSelectedReviewPage(current => current ?? value.pages[0]?.page ?? null); })
+      .catch(() => setReview(null));
+  }, [ingestion]);
+
+  useEffect(() => {
+    if (!ingestion || selectedReviewPage === null) { setReviewPage(null); return; }
+    api<ReviewPage>(`/ingestion/jobs/${ingestion.id}/pages/${selectedReviewPage}`)
+      .then(value => { setReviewPage(value); setCorrectionText(value.blocks.map(block => block.text).join("\n\n")); })
+      .catch(() => setReviewPage(null));
+  }, [ingestion, selectedReviewPage]);
 
   useEffect(() => {
     if (!chapterId) return;
@@ -236,7 +260,15 @@ export default function BookWorkspace({ bookId }: { bookId: string }) {
       });
       setMessages(current => [
         ...current,
-        { role: "assistant", content: answer.answer, citations: answer.citations, status: answer.status },
+        {
+          role: "assistant",
+          content: answer.answer,
+          citations: answer.citations,
+          status: answer.status,
+          grounding_level: answer.grounding_level,
+          locator_verified: answer.locator_verified,
+          claim_supported: answer.claim_supported,
+        },
       ]);
     } catch (reason) {
       if (reason instanceof Error && reason.name === "AbortError") return;
@@ -271,18 +303,30 @@ export default function BookWorkspace({ bookId }: { bookId: string }) {
       setChapterId(hit.chapter_id);
       setOffset(0);
     }
-    if (hit.canonical_version && typeof hit.source_start === "number" && typeof hit.source_end === "number") {
+    const spanStart = typeof hit.evidence_start === "number" ? hit.evidence_start : hit.source_start;
+    const spanEnd = typeof hit.evidence_end === "number" ? hit.evidence_end : hit.source_end;
+    if (hit.canonical_version && typeof spanStart === "number" && typeof spanEnd === "number") {
       try {
         const passage = await api<{ text: string; locator: Record<string, unknown> | null; chapter_id: string }>(
-          `/ingestion/books/${bookId}/source-span?canonical_version=${encodeURIComponent(hit.canonical_version)}&start=${hit.source_start}&end=${hit.source_end}`,
+          `/ingestion/books/${bookId}/source-span?canonical_version=${encodeURIComponent(hit.canonical_version)}&start=${spanStart}&end=${spanEnd}`,
         );
-        setCitation({ text: passage.text, locator: passage.locator, chapter_id: passage.chapter_id, unit_id: "", ordinal: 0 });
+        setCitation({
+          text: passage.text,
+          locator: passage.locator,
+          chapter_id: passage.chapter_id,
+          unit_id: hit.source_unit_ids?.[0] || "",
+          ordinal: 0,
+          evidence_text: hit.evidence_text || passage.text,
+          precision: hit.precision,
+        });
         setTab("read");
         window.scrollTo({ top: 0, behavior: "smooth" });
         return;
       } catch (reason) {
-        setError(reason instanceof Error ? reason.message : "Không mở được đoạn nguồn.");
-        return;
+        if (!hit.source_unit_ids?.[0]) {
+          setError(reason instanceof Error ? reason.message : "Không mở được đoạn nguồn.");
+          return;
+        }
       }
     }
     const unitId = hit.source_unit_ids?.[0];
@@ -363,6 +407,14 @@ export default function BookWorkspace({ bookId }: { bookId: string }) {
           onSearchWorkspace={() => setTab("search")}
           onSelectTab={next => { setFocusMode(false); setTab(next); }}
           onSelectConversation={id => { setFocusMode(false); setConversationId(id); setTab("chat"); }}
+          onRenameConversation={(id, title) => setConversations(cur => cur.map(c => (c.id === id ? { ...c, title } : c)))}
+          onDeleteConversation={id => {
+            setConversations(cur => cur.filter(c => c.id !== id));
+            if (conversationId === id) {
+              setConversationId("");
+              setMessages([]);
+            }
+          }}
           onLogout={() => void logout()}
           translationProgress={translationProgress}
           translationStatus={translationStatus}
@@ -468,11 +520,48 @@ export default function BookWorkspace({ bookId }: { bookId: string }) {
               {book && <span className="badge">{statusName(book.status === "ready" ? "ready" : (book.extraction_status || book.status))}</span>}
             </div>
             {error && <p className="status error" role="alert">{error}</p>}
-            {ingestion && ingestion.status === "needs_review" && ingestion.warnings.length > 0 && (
+            {ingestion && ingestion.status === "needs_review" && review && (
               <div className="status" role="status">
                 <strong>Cần đối chiếu bản gốc</strong>
-                <ul>{ingestion.warnings.slice(0, 8).map((warning, index) => <li key={`${warning}-${index}`}>{ingestionWarningLabel(warning)}</li>)}</ul>
-                {ingestion.warnings.length > 8 && <p>Còn {ingestion.warnings.length - 8} cảnh báo khác.</p>}
+                <p>{review.pages.length} trang cần xem · {ingestion.warnings.length} cảnh báo được nhóm theo nguyên nhân.</p>
+                <ul>{review.warning_groups.map(group => <li key={group.code}>
+                  {ingestionWarningLabel(group.pages.length === 1
+                    ? `${group.code}_page:${group.pages[0]}` : group.code)} · {group.count} {group.pages.length ? "trang" : "cảnh báo"}
+                </li>)}</ul>
+                {review.pages.length > 0 && <div className="actions" aria-label="Trang cần kiểm tra">
+                  {review.pages.map(page => <button key={page.page} type="button"
+                    className="button quiet" aria-pressed={selectedReviewPage === page.page}
+                    onClick={() => setSelectedReviewPage(page.page)}>Trang PDF {page.page}{page.correction_recorded ? " · đã sửa" : ""}</button>)}
+                </div>}
+                {selectedReviewPage !== null && reviewPage?.page === selectedReviewPage && <div
+                  style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 20 }}>
+                  <div><strong>Bản scan · trang PDF {selectedReviewPage}</strong>
+                    {/* The owner-checked endpoint serves a bounded page rendering. */}
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img style={{ width: "100%", height: "auto" }} alt={`Bản scan trang PDF ${selectedReviewPage}`}
+                      src={`/backend/ingestion/jobs/${ingestion.id}/pages/${selectedReviewPage}/scan`} />
+                  </div>
+                  <div><strong>Văn bản đã trích xuất</strong>
+                    <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: 560, overflow: "auto" }}>
+                      {reviewPage.blocks.map(block => block.text).join("\n\n") || "Chưa nhận diện được chữ trên trang này."}
+                    </pre>
+                    <label htmlFor="page-correction">Sửa theo bản scan</label>
+                    <textarea id="page-correction" value={correctionText} rows={8}
+                      onChange={event => setCorrectionText(event.target.value)} />
+                    <button type="button" className="button secondary" disabled={busy || !correctionText.trim()}
+                      onClick={() => void act(() => api(
+                        `/ingestion/jobs/${ingestion.id}/pages/${selectedReviewPage}/corrections`,
+                        json({ text: correctionText, reason: "Đã đối chiếu với bản scan và sửa văn bản trang này." }),
+                      ))}>Lưu bản sửa cho trang này</button>
+                    {reviewPage.nontext_eligible && <button type="button" className="button quiet" disabled={busy}
+                      onClick={() => void act(() => api(
+                        `/ingestion/jobs/${ingestion.id}/pages/${selectedReviewPage}/corrections`,
+                        json({ action: "confirm_nontext", text: "",
+                          role: selectedReviewPage === ingestion.expected_sections ? "back_matter" : "illustration",
+                          reason: "Đã xem bản scan và xác nhận trang không có văn bản truyện." }),
+                      ))}>Xác nhận trang không có văn bản truyện</button>}
+                  </div>
+                </div>}
               </div>
             )}
             {book && !["ready"].includes(book.status) && (
@@ -509,13 +598,19 @@ export default function BookWorkspace({ bookId }: { bookId: string }) {
                     {ingestion.status === "ocr_required" ? "Thử lại với OCR" : "Thử lại"}
                   </button>
                 )}
-                {ingestion.status === "needs_review" && (
+                {ingestion.status === "needs_review" && review?.review_eligible && (
                   <button
                     className="button secondary"
                     disabled={busy}
                     onClick={() => void act(() => api(`/ingestion/jobs/${ingestion.id}/accept-review`, json({ reason: "Đã kiểm tra bản gốc và xác nhận tiếp tục xử lý" })))}
                   >
                     Xác nhận giữ bản gốc &amp; tiếp tục
+                  </button>
+                )}
+                {ingestion.status === "needs_review" && book?.source_format === "pdf" && (
+                  <button className="button quiet" disabled={busy}
+                    onClick={() => void act(() => api(`/ingestion/books/${bookId}/reprocess`, { method: "POST" }))}>
+                    Tạo bản nguồn để kiểm tra
                   </button>
                 )}
                 {!["ready", "failed", "canceled", "ocr_required"].includes(ingestion.status) && (

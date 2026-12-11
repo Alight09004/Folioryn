@@ -1,0 +1,3 @@
+# Optional worker runtime. Install separately from the API and standard worker.
+# The default extraction path does not import this package.
+docling-slim[convert-core,format-pdf,models-local]==2.158.0

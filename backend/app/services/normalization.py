@@ -101,7 +101,7 @@ def build(book_id: str, source_hash: str, extracted: Extraction,
         current["end"] = block["end"]
         current["byte_end"] = block["byte_end"]
         if block["kind"] == "heading" and not current["title"]:
-            current["title"] = text[block["start"]:block["end"]][:255]
+            current["title"] = " ".join(text[block["start"]:block["end"]].split())[:255]
     units = []
     chunks = []
     for chapter in chapters:

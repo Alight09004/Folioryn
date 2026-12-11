@@ -137,6 +137,84 @@ def test_private_maurice_exact_reference_if_available():
     assert all(canonical.text[c["start"]:c["end"]].strip() for c in canonical.chunks)
 
 
+def test_private_alice_recovers_twelve_chapters_without_promoting_source():
+    root = Path(__file__).resolve().parents[1] / "data" / "local_objects_folioryn_dev"
+    matches = list(root.glob("users/*/books/a99e1376-584e-4c8b-8a7b-2c549145fc37/original.pdf"))
+    if not matches:
+        pytest.skip("Private Alice original is unavailable")
+    original = matches[0]
+    assert hashlib.sha256(original.read_bytes()).hexdigest() == "21ccde5fdb5005144124d7c5fd2a5200615b038fba0364ff70831e5794722b60"
+    artifacts = sorted(original.parent.glob("extraction/*/page-*.json"))
+    if len(artifacts) != 216:
+        pytest.skip("Private Alice checkpoints are unavailable")
+    blocks = [ParsedBlock(**entry) for path in artifacts
+              for entry in json.loads(path.read_text(encoding="utf-8"))["blocks"]]
+    extracted = structure_pdf(Extraction(blocks, 216, 216,
+        pipeline_fingerprint="alice-structure-regression"), [], pdf_paragraph_breaks(original))
+    canonical = build("a99e1376-584e-4c8b-8a7b-2c549145fc37",
+        "21ccde5fdb5005144124d7c5fd2a5200615b038fba0364ff70831e5794722b60",
+        extracted, pipeline_version=STRUCTURE_VERSION)
+    main = [chapter for chapter in canonical.chapters if chapter["role"] == "main"]
+    assert len(main) == 12
+    assert [chapter["locator"]["page"] for chapter in main] == [
+        19, 33, 47, 59, 76, 92, 111, 128, 146, 163, 178, 192]
+    assert all(chapter["structure_confidence"] == "medium" for chapter in main)
+    assert len({chapter["title"] for chapter in main}) == 12
+
+
+def test_private_alice_page_73_does_not_append_reversed_ocr_to_prose():
+    from app.services.ocr_pdf import extract_page, open_documents
+    root = Path(__file__).resolve().parents[1] / "data" / "local_objects_folioryn_dev"
+    matches = list(root.glob("users/*/books/a99e1376-584e-4c8b-8a7b-2c549145fc37/original.pdf"))
+    if not matches:
+        pytest.skip("Private Alice original is unavailable")
+    original = matches[0]
+    assert hashlib.sha256(original.read_bytes()).hexdigest() == "21ccde5fdb5005144124d7c5fd2a5200615b038fba0364ff70831e5794722b60"
+    native, rendered = open_documents(original)
+    try:
+        page = native.pages[72]
+        result = extract_page(page, rendered, 73, "eng")
+        page.close()
+    finally:
+        native.close()
+        rendered.close()
+    assert result.needs_review
+    assert len(result.blocks) == 1
+    assert result.blocks[0].locator["extraction_method"] == "native"
+    assert "a great thistle" in result.blocks[0].text
+    assert any(candidate["engine"] == "tesseract" for candidate in result.candidates)
+    assert "overlapping_text_candidate_selected_page:73" in result.warnings
+
+
+def test_private_alice_nontext_review_eligibility():
+    from app.models import ExtractionPage
+    from app.routers.ingestion import _nontext_eligible
+    from app.services.ocr_pdf import extract_page, open_documents
+    root = Path(__file__).resolve().parents[1] / "data" / "local_objects_folioryn_dev"
+    matches = list(root.glob("users/*/books/a99e1376-584e-4c8b-8a7b-2c549145fc37/original.pdf"))
+    if not matches:
+        pytest.skip("Private Alice original is unavailable")
+    original = matches[0]
+    assert hashlib.sha256(original.read_bytes()).hexdigest() == "21ccde5fdb5005144124d7c5fd2a5200615b038fba0364ff70831e5794722b60"
+    native, rendered = open_documents(original)
+    try:
+        for number, eligible in [(1, False), (5, False), (10, True),
+                                 (73, False), (214, True), (215, True), (216, True)]:
+            page = native.pages[number - 1]
+            result = extract_page(page, rendered, number, "eng")
+            page.close()
+            checkpoint = ExtractionPage(page_number=number, method=result.method,
+                confidence=round(result.confidence) if result.confidence is not None else None,
+                needs_review=int(result.needs_review), artifact_key="private",
+                artifact_sha256="a" * 64, run_id="test")
+            artifact = {"blocks": [{"text": block.text} for block in result.blocks],
+                        "candidates": result.candidates}
+            assert _nontext_eligible(checkpoint, artifact, 216) is eligible
+    finally:
+        native.close()
+        rendered.close()
+
+
 def test_structure_pdf_strips_running_headers_and_footers_while_keeping_chapters():
     raw = Extraction(
         blocks=[

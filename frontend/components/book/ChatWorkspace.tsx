@@ -2,7 +2,23 @@
 
 import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
 import type { Book, SearchHit } from "@/lib/types";
-import { ChatMessage, citationLabel, coverTone } from "@/components/book/bookHelpers";
+import { ChatMessage, citationDistinctLabel, coverTone } from "@/components/book/bookHelpers";
+
+function renderHighlightedExcerpt(excerpt: string, evidence?: string) {
+  const cleanEvidence = (evidence || "").trim();
+  if (!cleanEvidence || cleanEvidence === excerpt.trim()) {
+    return cleanEvidence ? <mark className="chat-evidence-mark">{excerpt}</mark> : excerpt;
+  }
+  const idx = excerpt.indexOf(cleanEvidence);
+  if (idx < 0) return excerpt;
+  return (
+    <>
+      {excerpt.slice(0, idx)}
+      <mark className="chat-evidence-mark">{cleanEvidence}</mark>
+      {excerpt.slice(idx + cleanEvidence.length)}
+    </>
+  );
+}
 
 const STARTER_PROMPTS = [
   "Tóm tắt phần mở đầu",
@@ -172,12 +188,19 @@ export default function ChatWorkspace({
                     const isIncomplete = message.status === "incomplete_generation";
                     const isInsufficient = message.status === "insufficient_evidence";
                     const hasCitations = Boolean(message.citations && message.citations.length > 0);
-                    const isVerified = !isIncomplete && !isInsufficient && hasCitations;
+                    const hasSpanEvidence = Boolean(
+                      message.citations?.every(c => c.precision === "span" || c.precision === "sentence" || !c.precision),
+                    );
+                    const isVerified = !isIncomplete && !isInsufficient && hasCitations &&
+                      message.claim_supported === true && message.locator_verified === true;
+                    const isPartial = hasCitations && !hasSpanEvidence;
                     const badgeLabel = isIncomplete
                       ? "Chưa hoàn chỉnh"
                       : isVerified
-                        ? "Grounded"
-                        : "Chưa đủ căn cứ";
+                        ? "Trích dẫn khớp nội dung"
+                        : hasCitations
+                          ? (isPartial ? "Có dẫn nguồn · Theo trang" : "Có dẫn nguồn")
+                          : "Chưa đủ căn cứ";
                     return (
                     <article className="chat-msg-assistant" key={message.id || index}>
                       <div className="chat-assistant-head">
@@ -194,14 +217,14 @@ export default function ChatWorkspace({
 
                       {message.citations && message.citations.length > 0 && (
                         <div className="chat-citation-row">
-                          {message.citations.map((hit, i) => (
+                          {message.citations.map((hit, i, arr) => (
                             <button
                               key={i}
                               type="button"
                               onClick={() => { setSelectedCitations(message.citations || []); setShowSources(true); }}
                               className="chat-citation-pill"
                             >
-                              {citationLabel(hit, i)}
+                              {citationDistinctLabel(hit, i, arr)}
                             </button>
                           ))}
                         </div>
@@ -292,17 +315,38 @@ export default function ChatWorkspace({
               {latestCitations.length === 0 ? (
                 <p className="small muted">Các đoạn trích dẫn sẽ hiển thị tại đây khi có câu trả lời.</p>
               ) : (
-                latestCitations.map((hit, idx) => (
-                  <div className="chat-source-card" key={`${hit.book_id}-${idx}`}>
-                    <div className="chat-source-card-head">
-                      <span className="lib-lang-pill">{citationLabel(hit, idx)}</span>
-                      <a href="#reader" onClick={event => void onOpenSource(event, hit)} className="chat-open-reader-link">
-                        Open in Reader
-                      </a>
+                latestCitations.map((hit, idx) => {
+                  const displayExcerpt = hit.excerpt || hit.text;
+                  const precisionText =
+                    hit.precision === "span" || hit.precision === "sentence"
+                      ? "Đoạn chứng cứ"
+                      : "Theo trang";
+                  return (
+                    <div className="chat-source-card" key={`${hit.book_id}-${idx}`}>
+                      <div className="chat-source-card-head">
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <span className="lib-lang-pill">{citationDistinctLabel(hit, idx, latestCitations)}</span>
+                          <span className="small muted">{precisionText}</span>
+                        </div>
+                        <a href="#reader" onClick={event => void onOpenSource(event, hit)} className="chat-open-reader-link">
+                          Open in Reader
+                        </a>
+                      </div>
+                      {hit.translated_excerpt ? (
+                        <>
+                          <p className="chat-source-text">
+                            {renderHighlightedExcerpt(hit.translated_excerpt, hit.translated_evidence_text || undefined)}
+                          </p>
+                          <p className="small muted" style={{ marginTop: 6, marginBottom: 0 }}>
+                            Nguyên tác: {displayExcerpt}
+                          </p>
+                        </>
+                      ) : (
+                        <p className="chat-source-text">{renderHighlightedExcerpt(displayExcerpt, hit.evidence_text)}</p>
+                      )}
                     </div>
-                    <p className="chat-source-text">{hit.text}</p>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </aside>

@@ -1,8 +1,8 @@
 
 import json
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import case, select
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from sqlalchemy import case, delete, select
 from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.auth import owner_id, owned_book
@@ -34,6 +34,10 @@ class ConversationCreate(BaseModel):
     title: str = Field(default="Book conversation", min_length=1, max_length=255)
 
 
+class ConversationUpdate(BaseModel):
+    title: str = Field(min_length=1, max_length=255)
+
+
 def _conversation(db: Session, conversation_id: str) -> Conversation:
     item = db.get(Conversation, conversation_id)
     if item is None:
@@ -61,6 +65,26 @@ def list_conversations(book_id: str | None = None, limit: int = Query(20, ge=1, 
         query = query.where(Conversation.book_id == book_id)
     rows = db.scalars(query.order_by(Conversation.created_at.desc()).limit(limit)).all()
     return [{"id": x.id, "book_id": x.book_id, "title": x.title} for x in rows]
+
+
+@router.patch("/conversations/{conversation_id}")
+def rename_conversation(conversation_id: str, body: ConversationUpdate, db: Session = Depends(get_db)):
+    item = _conversation(db, conversation_id)
+    cleaned = body.title.strip()
+    if not cleaned:
+        raise HTTPException(422, "Conversation title cannot be empty")
+    item.title = cleaned
+    db.commit()
+    return {"id": item.id, "book_id": item.book_id, "title": item.title}
+
+
+@router.delete("/conversations/{conversation_id}", status_code=204)
+def delete_conversation(conversation_id: str, db: Session = Depends(get_db)):
+    item = _conversation(db, conversation_id)
+    db.execute(delete(ConversationMessage).where(ConversationMessage.conversation_id == conversation_id))
+    db.delete(item)
+    db.commit()
+    return Response(status_code=204)
 
 
 @router.get("/conversations/{conversation_id}/messages")
@@ -114,6 +138,7 @@ def ask_question(request: AskRequest, db: Session = Depends(get_db)):
         ).limit(4)).all()
         if prior_rows:
             args["history"] = [{"role": row.role, "content": row.content} for row in reversed(prior_rows)]
+    args["db"] = db
     result = ask_book(**args)
     from app.services.citation_provenance import locator_for_span
     for citation in result.get("citations", []):

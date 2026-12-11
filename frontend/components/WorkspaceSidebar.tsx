@@ -24,6 +24,8 @@ type WorkspaceSidebarProps = {
   onSearchWorkspace?: () => void;
   onSelectTab?: (tab: BookTab) => void;
   onSelectConversation?: (conversationId: string) => void;
+  onRenameConversation?: (conversationId: string, title: string) => void;
+  onDeleteConversation?: (conversationId: string) => void;
   onLogout: () => void;
   translationProgress?: number | null;
   translationStatus?: string | null;
@@ -55,6 +57,8 @@ export default function WorkspaceSidebar({
   onSearchWorkspace,
   onSelectTab,
   onSelectConversation,
+  onRenameConversation,
+  onDeleteConversation,
   onLogout,
   translationProgress,
   translationStatus,
@@ -62,6 +66,11 @@ export default function WorkspaceSidebar({
   const router = useRouter();
   const [collapsed, setCollapsed] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [convList, setConvList] = useState<ConversationItem[]>(conversations);
+  const [convMenuId, setConvMenuId] = useState<string | null>(null);
+  const [editingConvId, setEditingConvId] = useState<string | null>(null);
+  const [editingConvTitle, setEditingConvTitle] = useState("");
+  const [convBusy, setConvBusy] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState("");
   const [passageHits, setPassageHits] = useState<SearchHit[]>([]);
@@ -69,6 +78,53 @@ export default function WorkspaceSidebar({
   const [activeCmdIdx, setActiveCmdIdx] = useState(0);
   const footRef = useRef<HTMLDivElement | null>(null);
   const paletteInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setConvList(conversations);
+  }, [conversations]);
+
+  useEffect(() => {
+    if (!convMenuId) return;
+    function onDocClick() {
+      setConvMenuId(null);
+    }
+    window.addEventListener("click", onDocClick);
+    return () => window.removeEventListener("click", onDocClick);
+  }, [convMenuId]);
+
+  async function saveConversationTitle(id: string) {
+    const clean = editingConvTitle.trim();
+    if (!clean || convBusy) return;
+    setConvBusy(true);
+    try {
+      const updated = await api<ConversationItem>(`/chat/conversations/${id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ title: clean }),
+      });
+      setConvList(cur => cur.map(c => (c.id === id ? { ...c, title: updated.title } : c)));
+      onRenameConversation?.(id, updated.title);
+      setEditingConvId(null);
+    } catch {
+      // Keep editor open if request fails.
+    } finally {
+      setConvBusy(false);
+    }
+  }
+
+  async function removeConversation(id: string) {
+    if (convBusy) return;
+    setConvBusy(true);
+    try {
+      await api<void>(`/chat/conversations/${id}`, { method: "DELETE" });
+      setConvList(cur => cur.filter(c => c.id !== id));
+      onDeleteConversation?.(id);
+      setConvMenuId(null);
+    } catch {
+      // Keep item if delete fails.
+    } finally {
+      setConvBusy(false);
+    }
+  }
 
   useEffect(() => {
     function onGlobalKeyDown(event: KeyboardEvent) {
@@ -283,7 +339,7 @@ export default function WorkspaceSidebar({
   }
 
   return (
-    <aside id="app-sidebar" className={`lib-sidebar${collapsed ? " is-collapsed" : ""}`}>
+    <aside id="app-sidebar" data-tour="sidebar" className={`lib-sidebar${collapsed ? " is-collapsed" : ""}`}>
       <div className="lib-sidebar-top">
         <div className="lib-sidebar-brand">
           <BrandMark href="/library" />
@@ -330,7 +386,7 @@ export default function WorkspaceSidebar({
                 <circle cx="11" cy="11" r="8" />
                 <line x1="21" y1="21" x2="16.65" y2="16.65" />
               </svg>
-              <span className="lib-sidebar-label">Search workspace</span>
+              <span className="lib-sidebar-label">Tìm kiếm nhanh</span>
             </span>
             <span className="lib-shortcut-key lib-sidebar-label">⌘K</span>
           </button>
@@ -346,11 +402,11 @@ export default function WorkspaceSidebar({
               <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
               <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
             </svg>
-            <span className="lib-sidebar-label">My Library</span>
+            <span className="lib-sidebar-label">Thư viện của tôi</span>
           </Link>
 
           <div className="lib-sidebar-section lib-sidebar-label">
-            <span className="lib-sidebar-heading">Recently opened</span>
+            <span className="lib-sidebar-heading">Mở gần đây</span>
             {books.length === 0 ? (
               <span className="lib-sidebar-empty">Chưa có sách nào</span>
             ) : (
@@ -362,7 +418,7 @@ export default function WorkspaceSidebar({
                 >
                   <span className="lib-recent-title">{book.title || book.filename}</span>
                   <span className="lib-recent-fmt">
-                    {book.chapter_count > 0 ? `${book.chapter_count} ch` : (book.source_format || "TXT").toUpperCase()}
+                    {book.chapter_count > 0 ? `${book.chapter_count} chương` : (book.source_format || "TXT").toUpperCase()}
                   </span>
                 </Link>
               ))
@@ -370,10 +426,10 @@ export default function WorkspaceSidebar({
           </div>
 
           <div className="lib-sidebar-section lib-sidebar-label">
-            <span className="lib-sidebar-heading">Current book</span>
+            <span className="lib-sidebar-heading">Sách đang mở</span>
             {renderBookTabLink(
               "read",
-              "Reader",
+              "Đọc sách",
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z" />
                 <path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z" />
@@ -381,7 +437,7 @@ export default function WorkspaceSidebar({
             )}
             {renderBookTabLink(
               "translation",
-              "Translation",
+              "Dịch thuật",
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="m5 8 6 6" />
                 <path d="m4 14 6-6 2-3" />
@@ -393,7 +449,7 @@ export default function WorkspaceSidebar({
             )}
             {renderBookTabLink(
               "memory",
-              "Book Memory",
+              "Bộ nhớ sách",
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M12 2a7 7 0 0 0-7 7c0 2.5 1.3 4.7 3.3 5.9L9 19h6l.7-4.1A7 7 0 0 0 12 2z" />
                 <line x1="9" y1="22" x2="15" y2="22" />
@@ -401,7 +457,7 @@ export default function WorkspaceSidebar({
             )}
             {renderBookTabLink(
               "search",
-              "Search inside book",
+              "Tìm trong sách",
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
                 <circle cx="11.5" cy="14.5" r="2.5" />
@@ -410,7 +466,7 @@ export default function WorkspaceSidebar({
             )}
             {renderBookTabLink(
               "chat",
-              "Ask AI",
+              "Hỏi AI",
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
               </svg>,
@@ -418,30 +474,101 @@ export default function WorkspaceSidebar({
           </div>
 
           <div className="lib-sidebar-section lib-sidebar-label">
-            <span className="lib-sidebar-heading">Recent conversations</span>
-            {conversations.length === 0 ? (
+            <span className="lib-sidebar-heading">Hội thoại gần đây</span>
+            {convList.length === 0 ? (
               <span className="lib-sidebar-empty">Chưa có hội thoại</span>
             ) : (
-              conversations.map(item =>
-                onSelectConversation ? (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => onSelectConversation(item.id)}
-                    className={`lib-recent-link lib-recent-btn${activeConversationId === item.id ? " is-current" : ""}`}
-                  >
-                    <span className="lib-recent-title">{item.title}</span>
-                  </button>
-                ) : (
-                  <Link
-                    key={item.id}
-                    href={bookTabHref("chat")}
-                    className={`lib-recent-link${activeConversationId === item.id ? " is-current" : ""}`}
-                  >
-                    <span className="lib-recent-title">{item.title}</span>
-                  </Link>
-                ),
-              )
+              convList.map(item => (
+                <div
+                  key={item.id}
+                  className={`lib-recent-row${activeConversationId === item.id ? " is-current" : ""}`}
+                >
+                  {editingConvId === item.id ? (
+                    <form
+                      className="lib-conv-edit-form"
+                      onSubmit={event => {
+                        event.preventDefault();
+                        void saveConversationTitle(item.id);
+                      }}
+                    >
+                      <input
+                        type="text"
+                        value={editingConvTitle}
+                        onChange={e => setEditingConvTitle(e.target.value)}
+                        onKeyDown={e => {
+                          if (e.key === "Escape") setEditingConvId(null);
+                        }}
+                        aria-label="Tên hội thoại mới"
+                        className="lib-conv-edit-input"
+                        autoFocus
+                        maxLength={255}
+                      />
+                      <button type="submit" className="lib-conv-edit-btn" disabled={convBusy || !editingConvTitle.trim()} title="Lưu">
+                        ✓
+                      </button>
+                      <button type="button" className="lib-conv-edit-btn" onClick={() => setEditingConvId(null)} title="Hủy">
+                        ✕
+                      </button>
+                    </form>
+                  ) : (
+                    <>
+                      {onSelectConversation ? (
+                        <button
+                          type="button"
+                          onClick={() => onSelectConversation(item.id)}
+                          className={`lib-recent-link lib-recent-btn${activeConversationId === item.id ? " is-current" : ""}`}
+                        >
+                          <span className="lib-recent-title">{item.title}</span>
+                        </button>
+                      ) : (
+                        <Link
+                          href={bookTabHref("chat")}
+                          className={`lib-recent-link${activeConversationId === item.id ? " is-current" : ""}`}
+                        >
+                          <span className="lib-recent-title">{item.title}</span>
+                        </Link>
+                      )}
+                      <button
+                        type="button"
+                        aria-label={`Thao tác cho ${item.title}`}
+                        aria-expanded={convMenuId === item.id}
+                        className="lib-recent-more"
+                        onClick={event => {
+                          event.stopPropagation();
+                          setConvMenuId(convMenuId === item.id ? null : item.id);
+                        }}
+                      >
+                        ···
+                      </button>
+                      {convMenuId === item.id && (
+                        <div className="lib-conv-menu" role="menu" onClick={e => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="lib-card-menu-item"
+                            onClick={() => {
+                              setConvMenuId(null);
+                              setEditingConvId(item.id);
+                              setEditingConvTitle(item.title);
+                            }}
+                          >
+                            Sửa tên
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="lib-card-menu-item is-danger"
+                            disabled={convBusy}
+                            onClick={() => void removeConversation(item.id)}
+                          >
+                            Xóa
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              ))
             )}
           </div>
         </nav>

@@ -4,8 +4,9 @@ import os
 import tempfile
 import uuid
 from pathlib import Path
+from typing import Literal
 
-from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, UploadFile, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -14,11 +15,13 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.auth import owner_id, owned_book
 from app.models import (Book, Chapter, DocumentBlock, IngestionJob, SourceUnit,
-                        ExtractionRun, ExtractionPage, SourceVersion, SourceReprocessJob, RetrievalChunk)
+                        ExtractionRun, ExtractionPage, ExtractionReviewDecision,
+                        SourceVersion, SourceReprocessJob, RetrievalChunk)
 from app.services.parsers.base import ExtractionError, sniff
 from app.services.ingestion_jobs import retry_ocr_required
 from app.services.source_access import chapter_text, unit_text
-from app.services.storage import object_sha256, upload_stream, download_range
+from app.services.storage import object_sha256, upload_stream, download_range, download_limited
+from app.services.document_warnings import classify_warning, summarize_warnings
 
 
 def private_development_only():
@@ -50,6 +53,13 @@ class JobOut(BaseModel):
 
 
 class ReviewDecision(BaseModel):
+    reason: str = Field(min_length=10, max_length=500)
+
+
+class PageCorrection(BaseModel):
+    action: Literal["transcribe", "confirm_nontext"] = "transcribe"
+    text: str = Field(default="", max_length=20000)
+    role: Literal["illustration", "blank", "back_matter"] | None = None
     reason: str = Field(min_length=10, max_length=500)
 
 
@@ -171,8 +181,9 @@ def _reprocess_out(job: SourceReprocessJob) -> dict:
 @router.post("/books/{book_id}/reprocess", status_code=202, response_model=ReprocessOut)
 def reprocess_source(book_id: str, db: Session = Depends(get_db)):
     book = owned_book(db, book_id)
-    if book.status != "ready" or book.source_format != "pdf" or not book.original_sha256:
-        raise HTTPException(409, "A ready PDF with its private original is required")
+    if (book.status != "ready" and book.extraction_status != "needs_review") or (
+            book.source_format != "pdf" or not book.original_sha256 or not book.normalized_storage_key):
+        raise HTTPException(409, "A checkpointed PDF with its private original is required")
     existing = db.scalar(select(SourceReprocessJob).where(
         SourceReprocessJob.book_id == book_id,
         SourceReprocessJob.status.in_(("queued", "running"))).limit(1))
@@ -251,6 +262,11 @@ def accept_source_review(book_id: str, version_id: str, body: ReviewDecision,
         .with_for_update().limit(1))
     if not job or job.status != "needs_review":
         raise HTTPException(409, "Source is not awaiting review")
+    warnings = json.loads(version.warnings_json)
+    if any(classify_warning(warning)["blocks_publication"] for warning in warnings):
+        raise HTTPException(409, "Candidate has unresolved source integrity issues")
+    if version.chapter_count < 1 or version.chunk_count < 1:
+        raise HTTPException(409, "Candidate source structure is incomplete")
     comparison = json.loads(version.comparison_json)
     comparison["review_reason"] = body.reason[:200]
     version.comparison_json = json.dumps(comparison)
@@ -293,6 +309,155 @@ def _out(job: IngestionJob) -> dict:
             "processed_sections": job.processed_sections, "expected_chunks": job.expected_chunks,
             "indexed_chunks": job.indexed_chunks, "extracted_characters": job.extracted_characters,
             "warnings": json.loads(job.warnings_json), "error_code": job.error_code}
+
+
+@router.get("/jobs/{job_id}/review")
+def review_summary(job_id: str, db: Session = Depends(get_db)):
+    job = _job(db, job_id)
+    run = db.scalar(select(ExtractionRun).where(ExtractionRun.job_id == job.id)
+                    .order_by(ExtractionRun.created_at.desc()).limit(1))
+    pages = db.scalars(select(ExtractionPage).where(ExtractionPage.run_id == run.id)
+                       .order_by(ExtractionPage.page_number)).all() if run else []
+    decisions = db.scalars(select(ExtractionReviewDecision).join(ExtractionRun).where(
+        ExtractionRun.book_id == job.book_id,
+        ExtractionRun.source_sha256 == job.original_sha256,
+        ExtractionReviewDecision.owner_id == db.info.get("owner_id"))
+        .order_by(ExtractionReviewDecision.created_at,
+                  ExtractionReviewDecision.id)).all() if run else []
+    decisions_by_page = {decision.page_number: decision for decision in decisions}
+    warnings = json.loads(job.warnings_json)
+    coverage = bool(run and len(pages) == run.expected_pages and
+                    all(page.page_number == index for index, page in enumerate(pages, 1)))
+    unresolved = [page.page_number for page in pages if page.method == "uncertain" or page.needs_review]
+    # Preserve the legacy accept-review contract, but make its actual eligibility
+    # visible to clients before they offer a continuation action.
+    integrity_warning = any(classify_warning(warning)["blocks_publication"]
+                            for warning in warnings)
+    eligible = bool(job.status == "needs_review" and job.source_format == "pdf"
+                    and coverage and not unresolved and not integrity_warning)
+    return {"job_id": job.id, "quality_state": "integrity_blocked" if unresolved or not coverage or integrity_warning
+            else "needs_review" if job.status == "needs_review" else "ready_with_warnings",
+            "review_eligible": eligible, "coverage_verified": coverage,
+            "warning_groups": summarize_warnings(warnings),
+            "pages": [{"page": page.page_number, "method": page.method,
+                       "confidence": page.confidence, "needs_review": bool(page.needs_review),
+                       "correction_recorded": bool(decisions_by_page.get(page.page_number) and
+                           decisions_by_page[page.page_number].artifact_sha256 == page.artifact_sha256)}
+                      for page in pages if page.needs_review or page.method == "uncertain"]}
+
+
+@router.get("/jobs/{job_id}/pages/{page_number}")
+def review_page(job_id: str, page_number: int, db: Session = Depends(get_db)):
+    job = _job(db, job_id)
+    run = db.scalar(select(ExtractionRun).where(ExtractionRun.job_id == job.id)
+                    .order_by(ExtractionRun.created_at.desc()).limit(1))
+    page = db.scalar(select(ExtractionPage).where(ExtractionPage.run_id == run.id,
+                     ExtractionPage.page_number == page_number)) if run else None
+    if not page:
+        raise HTTPException(404, "Page checkpoint not found")
+    raw = download_limited(page.artifact_key, 2 * 1024 * 1024)
+    if hashlib.sha256(raw).hexdigest() != page.artifact_sha256:
+        raise HTTPException(409, "Page checkpoint identity changed")
+    artifact = json.loads(raw)
+    return {"page": page_number, "method": page.method, "confidence": page.confidence,
+            "page_role": artifact.get("page_role", "unknown"),
+            "warnings": artifact.get("warnings", []), "blocks": artifact.get("blocks", []),
+            "candidates": artifact.get("candidates", []), "layout": artifact.get("layout"),
+            "nontext_eligible": _nontext_eligible(page, artifact, run.expected_pages),
+            "needs_review": bool(page.needs_review)}
+
+
+def _nontext_eligible(page: ExtractionPage, artifact: dict, total_pages: int) -> bool:
+    """Allow a human nontext decision only with no substantial readable candidate."""
+    if page.method == "ocr" and page.page_number == total_pages:
+        text = " ".join(block.get("text", "") for block in artifact.get("blocks", []))
+        return len(text.strip()) <= 5 and (page.confidence or 0) < 40
+    if page.method != "uncertain":
+        return False
+    candidates = artifact.get("candidates") or artifact.get("blocks", [])
+    from app.services.document_quality import assess_text
+    return all(len(item.get("text", "")) < 80 and
+               assess_text(item.get("text", "")).score < 0.65
+               for item in candidates)
+
+
+@router.post("/jobs/{job_id}/pages/{page_number}/corrections", status_code=201)
+def correct_review_page(job_id: str, page_number: int, body: PageCorrection,
+                        db: Session = Depends(get_db)):
+    job = _job(db, job_id)
+    book = owned_book(db, job.book_id)
+    if job.source_format != "pdf" or job.status != "needs_review":
+        raise HTTPException(409, "Page correction is unavailable")
+    run = db.scalar(select(ExtractionRun).where(ExtractionRun.job_id == job.id)
+                    .order_by(ExtractionRun.created_at.desc()).limit(1))
+    page = db.scalar(select(ExtractionPage).where(ExtractionPage.run_id == run.id,
+                     ExtractionPage.page_number == page_number)) if run else None
+    if not page or not (page.needs_review or page.method == "uncertain"):
+        raise HTTPException(409, "This page does not require a correction")
+    if db.scalar(select(SourceReprocessJob.id).where(SourceReprocessJob.book_id == book.id,
+            SourceReprocessJob.status.in_(("queued", "running"))).limit(1)):
+        raise HTTPException(409, "Wait for the current source candidate to finish")
+    source_artifact = download_limited(page.artifact_key, 2 * 1024 * 1024)
+    if hashlib.sha256(source_artifact).hexdigest() != page.artifact_sha256:
+        raise HTTPException(409, "Page checkpoint identity changed")
+    content = body.text.strip()
+    if body.action == "confirm_nontext":
+        role_matches_page = (body.role == "back_matter" if page_number == run.expected_pages
+                             else body.role in {"illustration", "blank"})
+        if not role_matches_page or content or not _nontext_eligible(page, json.loads(source_artifact), run.expected_pages):
+            raise HTTPException(409, "This page cannot be confirmed as nontext")
+    elif not content or len(content.encode("utf-8")) > 2 * 1024 * 1024:
+        raise HTTPException(422, "Correction text is empty or too large")
+    import io
+    raw = json.dumps({"action": body.action, "role": body.role,
+                      "text": content, "page": page_number,
+                      "original_artifact_sha256": page.artifact_sha256}, ensure_ascii=False).encode("utf-8")
+    digest = hashlib.sha256(raw).hexdigest()
+    decision_id = str(uuid.uuid4())
+    key = f"users/{book.owner_id}/books/{book.id}/review/{run.id}/{decision_id}-{digest}.json"
+    upload_stream(io.BytesIO(raw), key, "application/json", digest)
+    if object_sha256(key) != digest:
+        raise HTTPException(502, "Correction artifact could not be verified")
+    db.add(ExtractionReviewDecision(id=decision_id, run_id=run.id, owner_id=book.owner_id,
+        page_number=page_number, artifact_sha256=page.artifact_sha256,
+        corrected_key=key, corrected_sha256=digest, reason=body.reason))
+    db.commit()
+    return {"id": decision_id, "page": page_number, "status": "recorded",
+            "requires_new_candidate": True}
+
+
+@router.get("/jobs/{job_id}/pages/{page_number}/scan")
+def review_scan(job_id: str, page_number: int, db: Session = Depends(get_db)):
+    job = _job(db, job_id)
+    book = owned_book(db, job.book_id)
+    if job.source_format != "pdf" or not 1 <= page_number <= job.expected_sections:
+        raise HTTPException(404, "PDF page not found")
+    raw = download_limited(book.storage_key, MAX_UPLOAD)
+    if hashlib.sha256(raw).hexdigest() != book.original_sha256:
+        raise HTTPException(409, "Original PDF identity changed")
+    import io
+    import pypdfium2 as pdfium
+    document = pdfium.PdfDocument(raw)
+    try:
+        if page_number > len(document):
+            raise HTTPException(404, "PDF page not found")
+        page = document[page_number - 1]
+        try:
+            width, height = page.get_size()
+            if width * height * 1.5 ** 2 > 14_000_000 or max(width, height) * 1.5 > 6000:
+                raise HTTPException(413, "PDF page dimensions exceed review preview budget")
+            image = page.render(scale=1.5).to_pil()
+            try:
+                output = io.BytesIO()
+                image.save(output, format="PNG")
+            finally:
+                image.close()
+        finally:
+            page.close()
+    finally:
+        document.close()
+    return Response(content=output.getvalue(), media_type="image/png",
+                    headers={"Cache-Control": "private, no-store"})
 
 
 def _job(db: Session, job_id: str) -> IngestionJob:
@@ -464,9 +629,13 @@ def accept_review(job_id: str, body: ReviewDecision, db: Session = Depends(get_d
         if not run:
             raise HTTPException(409, "PDF page evidence is unavailable")
         pages = db.scalars(select(ExtractionPage).where(ExtractionPage.run_id == run.id)).all()
-        if len(pages) != run.expected_pages or any(page.method == "uncertain" for page in pages):
+        if len(pages) != run.expected_pages or any(page.page_number != number for number, page in
+                enumerate(sorted(pages, key=lambda item: item.page_number), 1)) or any(
+                page.method == "uncertain" or page.needs_review for page in pages):
             raise HTTPException(409, "PDF has missing or uncertain page content; review cannot override extraction integrity")
     warnings = json.loads(job.warnings_json)
+    if any(classify_warning(warning)["blocks_publication"] for warning in warnings):
+        raise HTTPException(409, "PDF has unresolved source integrity issues")
     warnings.append("human_review_accepted:" + body.reason[:200])
     job.warnings_json = json.dumps(warnings)
     job.status = "queued"

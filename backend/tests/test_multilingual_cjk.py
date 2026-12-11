@@ -222,3 +222,13 @@ def test_real_little_red_riding_hood_pinyin_pdf_if_present():
     detected = detect_source_language(full)
     assert detected.code == "zh-cn"
     assert "狼就自己开门进去了" in full
+
+
+def test_mixed_korean_and_japanese_detected_as_multilingual():
+    mixed_text = (
+        "토끼와 거북이 어느 따뜻한 봄날, 토끼가 자기의 빠른 걸음을 자랑하며 거북이를 놀렸습니다. "
+        "ウサギはピョンピョンと跳ねて、あっという間に山の中腹に到着しました。"
+    )
+    res = detect_source_language(mixed_text)
+    assert res.code == "mul"
+    assert res.warning == "source_language_mixed"

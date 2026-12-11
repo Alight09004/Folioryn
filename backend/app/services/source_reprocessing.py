@@ -17,9 +17,12 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.models import (Book, Chapter, ChapterSummary, CharacterFact, GlossaryEntry, DocumentBlock, ExtractionPage,
+                        ExtractionReviewDecision,
                         ExtractionRun, IngestionJob, RetrievalChunk, SourceReprocessJob,
                         SourceUnit, SourceVersion, TranslationJob, TranslationRevision)
 from app.services.document_structure import STRUCTURE_VERSION, pdf_outline, pdf_paragraph_breaks, pdf_metadata, structure_pdf
+from app.services.document_quality import classify_page_role
+from app.services.document_warnings import classify_warning
 from app.services.ingestion_index import upsert_batch, verify_ids
 from app.services.normalization import build, sha
 from app.services.parsers.base import Extraction, ExtractionError, ParsedBlock
@@ -110,8 +113,6 @@ def _pages(db: Session, book: Book) -> tuple[ExtractionRun, list[ExtractionPage]
                        .order_by(ExtractionPage.page_number)).all()
     if len(pages) != run.expected_pages or any(p.page_number != i for i, p in enumerate(pages, 1)):
         raise ExtractionError("incomplete_document", "Page checkpoints have a gap")
-    if any(page.needs_review or page.method == "uncertain" for page in pages):
-        raise ExtractionError("needs_review", "Page extraction requires review")
     return run, pages
 
 
@@ -121,6 +122,162 @@ def _write_object(data: bytes, key: str, content_type: str) -> None:
     upload_stream(BytesIO(data), key, content_type, digest)
     if object_sha256(key) != digest:
         raise ExtractionError("storage_unavailable", "Candidate artifact could not be verified")
+
+
+def _review_decisions(db: Session, book: Book) -> dict[tuple[int, str], ExtractionReviewDecision]:
+    """Latest append-only decision for each exact page artifact across runs."""
+    rows = db.scalars(select(ExtractionReviewDecision).join(ExtractionRun).where(
+        ExtractionRun.book_id == book.id,
+        ExtractionRun.owner_id == book.owner_id,
+        ExtractionRun.source_sha256 == book.original_sha256,
+        ExtractionReviewDecision.owner_id == book.owner_id)
+        .order_by(ExtractionReviewDecision.created_at,
+                  ExtractionReviewDecision.id)).all()
+    return {(row.page_number, row.artifact_sha256): row for row in rows}
+
+
+def _recover_pages(factory: sessionmaker, job_id: str, token: str, path: Path,
+                   book_id: str, owner_id: str, ingestion_job_id: str,
+                   original_hash: str) -> None:
+    """Build a separate, resumable page run; never alter an old checkpoint."""
+    from app.services.ocr_pdf import extract_page, open_documents, probe_image_script, _render
+    from app.services.source_language import ocr_languages_for_code
+    native, rendered = open_documents(path)
+    try:
+        total = len(native.pages)
+        config_hash = sha("source-recovery-v2:" + STRUCTURE_VERSION + ":" +
+            os.getenv("OCR_RENDER_DPI", "180") + ":" + os.getenv("OCR_MIN_MEAN_CONFIDENCE", "45"))
+        with factory() as db:
+            if not owns(db, job_id, token):
+                raise RuntimeError("Reprocessing lease was lost")
+            run = db.scalar(select(ExtractionRun).where(ExtractionRun.job_id == ingestion_job_id,
+                ExtractionRun.source_sha256 == original_hash,
+                ExtractionRun.config_hash == config_hash).order_by(ExtractionRun.created_at.desc()).limit(1))
+            if not run:
+                run = ExtractionRun(id=str(uuid.uuid4()), job_id=ingestion_job_id,
+                    book_id=book_id, owner_id=owner_id, source_sha256=original_hash,
+                    engine_version="source-recovery-v2", config_hash=config_hash,
+                    status="processing", expected_pages=total)
+                db.add(run)
+            elif run.expected_pages != total or run.owner_id != owner_id:
+                raise ExtractionError("source_mismatch", "Recovery checkpoint identity changed")
+            db.commit()
+            run_id = run.id
+            reusable = db.scalars(select(ExtractionPage).join(ExtractionRun).where(
+                ExtractionRun.book_id == book_id,
+                ExtractionRun.owner_id == owner_id,
+                ExtractionRun.source_sha256 == original_hash,
+                ExtractionRun.status == "pages_complete",
+                ExtractionRun.id != run_id).order_by(ExtractionRun.created_at.desc())).all()
+            reusable_by_page = {}
+            for old_page in reusable:
+                reusable_by_page.setdefault(old_page.page_number, old_page)
+            book = db.get(Book, book_id)
+            reviewed = set(_review_decisions(db, book))
+        hints = []
+        for hint_page in native.pages[:min(total, 40)]:
+            snippet = (hint_page.extract_text() or "")[:500]
+            if len(snippet) >= 100:
+                hints.append(snippet)
+            if len(hints) >= 5:
+                break
+        detected = detect_source_language(" ".join(hints))
+        if detected.code == "und" and total:
+            try:
+                probe = _render(rendered, 0)
+            except ExtractionError:
+                probe = None
+            script = None
+            if probe is not None:
+                try:
+                    script = probe_image_script(probe)
+                finally:
+                    probe.close()
+            if script:
+                from app.services.source_language import LanguageResult
+                detected = LanguageResult(script, 0.85, "ocr_script_probed")
+        language = ocr_languages_for_code(detected.code)
+        prefix = f"users/{owner_id}/books/{book_id}/extraction/{run_id}"
+        for number, page in enumerate(native.pages, 1):
+            renew(factory, job_id, token)
+            with factory() as db:
+                saved = db.scalar(select(ExtractionPage).where(ExtractionPage.run_id == run_id,
+                    ExtractionPage.page_number == number))
+            if saved:
+                if object_sha256(saved.artifact_key) != saved.artifact_sha256:
+                    raise ExtractionError("source_mismatch", "Recovery page artifact changed")
+                page.close()
+                continue
+            prior = reusable_by_page.get(number)
+            if prior and ((prior.method == "native" and not prior.needs_review) or
+                          (number, prior.artifact_sha256) in reviewed):
+                raw_prior = download_limited(prior.artifact_key, 2 * 1024 * 1024)
+                if hashlib.sha256(raw_prior).hexdigest() != prior.artifact_sha256:
+                    raise ExtractionError("source_mismatch", "Reusable page artifact changed")
+                old_warnings = json.loads(raw_prior).get("warnings", [])
+                if (number, prior.artifact_sha256) in reviewed or not any(warning.startswith(("hybrid_reading_order_review",
+                        "overlapping_text_layers", "unreliable_text_layer",
+                        "low_ocr_confidence")) for warning in old_warnings):
+                    with factory() as db:
+                        if not owns(db, job_id, token):
+                            raise RuntimeError("Reprocessing lease was lost")
+                        if not db.scalar(select(ExtractionPage.id).where(
+                                ExtractionPage.run_id == run_id,
+                                ExtractionPage.page_number == number)):
+                            db.add(ExtractionPage(id=str(uuid.uuid4()), run_id=run_id,
+                                page_number=number, method=prior.method,
+                                artifact_key=prior.artifact_key,
+                                artifact_sha256=prior.artifact_sha256,
+                                confidence=prior.confidence,
+                                needs_review=prior.needs_review))
+                        db.commit()
+                    page.close()
+                    continue
+            started = time.perf_counter()
+            try:
+                result = extract_page(page, rendered, number, language)
+            finally:
+                page.close()
+            artifact = json.dumps({"blocks": [{"text": b.text, "kind": b.kind,
+                "locator": b.locator, "formatting": b.formatting} for b in result.blocks],
+                "source_sha256": original_hash, "config_hash": config_hash,
+                "page": number, "selected_method": result.method,
+                "page_role": classify_page_role(result.method, result.blocks),
+                "warnings": result.warnings, "needs_review": result.needs_review,
+                "warning_records": [{**classify_warning(warning),
+                    "engine": result.method, "source_sha256": original_hash,
+                    "config_hash": config_hash} for warning in result.warnings],
+                "candidates": result.candidates,
+                "timings": {"extraction_seconds": round(time.perf_counter() - started, 4)}},
+                ensure_ascii=False).encode("utf-8")
+            if len(artifact) > 2 * 1024 * 1024:
+                raise ExtractionError("resource_limit", "Recovery page artifact exceeds budget")
+            digest = hashlib.sha256(artifact).hexdigest()
+            key = f"{prefix}/page-{number:05d}-{digest}.json"
+            _write_object(artifact, key, "application/json")
+            with factory() as db:
+                if not owns(db, job_id, token):
+                    raise RuntimeError("Reprocessing lease was lost")
+                if not db.scalar(select(ExtractionPage.id).where(
+                        ExtractionPage.run_id == run_id, ExtractionPage.page_number == number)):
+                    db.add(ExtractionPage(id=str(uuid.uuid4()), run_id=run_id,
+                        page_number=number, method=result.method, artifact_key=key,
+                        artifact_sha256=digest, confidence=round(result.confidence)
+                        if result.confidence is not None else None,
+                        needs_review=int(result.needs_review)))
+                db.commit()
+        with factory() as db:
+            if not owns(db, job_id, token):
+                raise RuntimeError("Reprocessing lease was lost")
+            numbers = db.scalars(select(ExtractionPage.page_number).where(
+                ExtractionPage.run_id == run_id).order_by(ExtractionPage.page_number)).all()
+            if numbers != list(range(1, total + 1)):
+                raise ExtractionError("incomplete_document", "Recovery page checkpoints have a gap")
+            db.get(ExtractionRun, run_id).status = "pages_complete"
+            db.commit()
+    finally:
+        native.close()
+        rendered.close()
 
 
 def _prepare(factory: sessionmaker, job_id: str, token: str) -> str:
@@ -135,7 +292,11 @@ def _prepare(factory: sessionmaker, job_id: str, token: str) -> str:
             raise ExtractionError("source_mismatch", "Original source identity changed")
         if book.source_format != "pdf" or not book.storage_key or not book.canonical_version:
             raise ExtractionError("unsupported_format", "Only checkpointed PDF books can be reprocessed")
-        _, pages = _pages(db, book)
+        run, pages = _pages(db, book)
+        decisions = _review_decisions(db, book)
+        recover_pages = (book.extraction_status == "needs_review" and
+                         run.engine_version != "source-recovery-v2")
+        ingestion_job_id = run.job_id
         book_id, owner_id, key, original_hash = book.id, book.owner_id, book.storage_key, book.original_sha256
         page_refs = [(p.page_number, p.artifact_key, p.artifact_sha256) for p in pages]
         db.commit()
@@ -149,23 +310,56 @@ def _prepare(factory: sessionmaker, job_id: str, token: str) -> str:
         with path.open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != original_hash:
                 raise ExtractionError("source_mismatch", "Downloaded original hash changed")
+        if recover_pages:
+            _recover_pages(factory, job_id, token, path, book_id, owner_id,
+                           ingestion_job_id, original_hash)
+            with factory() as db:
+                current = db.get(Book, book_id)
+                run, pages = _pages(db, current)
+                page_refs = [(p.page_number, p.artifact_key, p.artifact_sha256) for p in pages]
+                decisions = _review_decisions(db, current)
         outline, outline_warnings = pdf_outline(path)
         layout = pdf_paragraph_breaks(path)
         detected_title, detected_author = pdf_metadata(path)
         blocks = []
         artifact_hashes = []
         warnings = list(outline_warnings)
+        reviewed_pages = []
+        unresolved = {page.page_number for page in pages if page.needs_review or page.method == "uncertain"}
         for number, artifact_key, artifact_hash in page_refs:
             renew(factory, job_id, token)
             data = download_limited(artifact_key, 2 * 1024 * 1024)
             if hashlib.sha256(data).hexdigest() != artifact_hash:
                 raise ExtractionError("source_mismatch", "Page checkpoint artifact changed")
             record = json.loads(data)
-            if record.get("needs_review"):
-                raise ExtractionError("needs_review", "Page extraction requires review")
-            blocks.extend(ParsedBlock(**item) for item in record["blocks"])
-            warnings.extend(record.get("warnings", []))
-            artifact_hashes.append(artifact_hash)
+            decision = decisions.get((number, artifact_hash))
+            if decision:
+                corrected = download_limited(decision.corrected_key, 2 * 1024 * 1024)
+                if hashlib.sha256(corrected).hexdigest() != decision.corrected_sha256:
+                    raise ExtractionError("source_mismatch", "Page correction artifact changed")
+                correction = json.loads(corrected)
+                if correction.get("original_artifact_sha256") != artifact_hash:
+                    raise ExtractionError("source_mismatch", "Page correction references different evidence")
+                action = correction.get("action", "transcribe")
+                if action == "confirm_nontext" and correction.get("role") in {
+                        "illustration", "blank", "back_matter"} and not correction.get("text"):
+                    warnings.append(f"nontext_page_reviewed_page:{number}")
+                elif action == "transcribe" and correction.get("text", "").strip():
+                    blocks.append(ParsedBlock(correction["text"], "paragraph",
+                        {"format": "pdf", "page": number, "extraction_method": "human_transcription"}))
+                    warnings.append(f"human_transcription_reviewed_page:{number}")
+                else:
+                    raise ExtractionError("source_mismatch", "Page review decision is invalid")
+                reviewed_pages.append({"page": number, "action": action,
+                    "role": correction.get("role"), "decision_id": decision.id,
+                    "artifact_sha256": artifact_hash})
+                artifact_hashes.append(decision.corrected_sha256)
+            else:
+                if number in unresolved:
+                    warnings.append(f"page_extraction_unresolved_page:{number}")
+                blocks.extend(ParsedBlock(**item) for item in record["blocks"])
+                warnings.extend(record.get("warnings", []))
+                artifact_hashes.append(artifact_hash)
         fingerprint = sha(STRUCTURE_VERSION + ":" + ":".join(artifact_hashes))
         extracted = structure_pdf(Extraction(blocks, len(page_refs), len(page_refs),
             warnings, False, pipeline_fingerprint=fingerprint), outline, layout)
@@ -181,7 +375,11 @@ def _prepare(factory: sessionmaker, job_id: str, token: str) -> str:
             "normalized_sha256": canonical.digest, "structure_version": STRUCTURE_VERSION,
             "blocks": canonical.blocks, "chapters": canonical.chapters,
             "units": canonical.units, "chunks": canonical.chunks,
-            "warnings": extracted.warnings, "source_language": language.code}
+            "warnings": extracted.warnings,
+            "reviewed_pages": reviewed_pages,
+            "warning_records": [{**classify_warning(warning),
+                "source_version": canonical.version} for warning in extracted.warnings],
+            "source_language": language.code}
         _write_object(canonical.text.encode("utf-8"), source_key, "text/plain; charset=utf-8")
         _write_object(json.dumps(manifest, ensure_ascii=False).encode("utf-8"),
                       manifest_key, "application/json")
@@ -252,9 +450,9 @@ def _prepare(factory: sessionmaker, job_id: str, token: str) -> str:
             "translations_require_review": bool(old_revision_count),
             "memory_chapter_scopes_require_review": bool(scoped_memory),
             "approved_scoped_memory_count": scoped_memory}
-        review_required = any(w.startswith(("semantic_chapters_unverified",
-            "outline_heading_not_visible", "outline_entry_unreliable",
-            "cover_ocr_requires_source_review", "paragraph_geometry_unverified"))
+        review_required = any(w.startswith(("page_extraction_unresolved",
+            "semantic_chapters_unverified",
+            "outline_heading_not_visible", "outline_entry_unreliable"))
             for w in extracted.warnings)
         version = SourceVersion(id=str(uuid.uuid4()), book_id=book_id, owner_id=owner_id,
             canonical_version=canonical.version, original_sha256=original_hash,
