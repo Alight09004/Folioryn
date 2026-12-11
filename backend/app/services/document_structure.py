@@ -9,13 +9,14 @@ import re
 import statistics
 import unicodedata
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 
 import pypdfium2 as pdfium
 import pdfplumber
 
 from app.services.parsers.base import Extraction, ParsedBlock
 
-STRUCTURE_VERSION = "d1-structure-v2"
+STRUCTURE_VERSION = "d1-structure-v3"
 
 _CHAPTER_GUARD_RE = re.compile(
     r"^(?:chapter|part|book|chương|phần)\s+(?:\d+|[IVXLC]+)\b"
@@ -86,7 +87,37 @@ def _heading_line(lines: list[str], title: str) -> int | None:
     for index, line in enumerate(lines):
         if _fold(line) == wanted:
             return index
+    chapter = re.match(r"chapter\s+([ivxlc\d]+)", wanted, re.I)
+    if chapter:
+        for index, line in enumerate(lines[:12]):
+            joined = _fold(" ".join(lines[index:index + 2]))
+            if joined.startswith("chapter " + chapter.group(1)):
+                return index
     return None
+
+
+def _chapter_on_page(lines: list[str]) -> tuple[str, str, int] | None:
+    """Return visible chapter number, following title and line index."""
+    for index, line in enumerate(lines[:10]):
+        one = _fold(line)
+        two = _fold(" ".join(lines[index:index + 2]))
+        match = re.match(r"chapter\s+([ivxlc]+|\d+)\b", two, re.I)
+        if not match or (one != "chapter" and not one.startswith("chapter ")):
+            continue
+        title_index = index + (2 if one == "chapter" else 1)
+        return match.group(1).upper(), _fold(lines[title_index]) if title_index < len(lines) else "", index
+    return None
+
+
+def _chapter_heading_span(lines: list[str], index: int) -> int:
+    found = _chapter_on_page(lines[index:index + 3])
+    if not found or found[2] != 0:
+        return 1
+    span = 3 if _fold(lines[index]) == "chapter" else 2
+    title = lines[index + span - 1].strip() if index + span <= len(lines) else ""
+    if not title or len(title) > 100 or not any(ch.isalpha() for ch in title):
+        return 1
+    return span if title.upper() == title else 1
 
 
 def pdf_paragraph_breaks(path) -> dict[int, tuple[list[str], set[int]]]:
@@ -122,7 +153,8 @@ def pdf_metadata(path) -> tuple[str | None, str | None]:
 
 
 def structure_pdf(extracted: Extraction, outline: list[Heading],
-                  layout: dict[int, tuple[list[str], set[int]]] | None = None) -> Extraction:
+                  layout: dict[int, tuple[list[str], set[int]]] | None = None,
+                  layout_headings: list[Heading] | None = None) -> Extraction:
     """Refine page blocks without discarding a character of checkpoint text.
 
     Only exact visible headings become boundaries. OCR pages are left intact;
@@ -132,20 +164,46 @@ def structure_pdf(extracted: Extraction, outline: list[Heading],
     for item in outline:
         by_page.setdefault(item.page, []).append(item)
     if not outline:
-        pages = {block.locator.get("page"): block.text.splitlines()
-                 for block in extracted.blocks if isinstance(block.locator.get("page"), int)}
+        # Prefer native text when several image XObjects repeat the same OCR.
+        pages: dict[int, list[str]] = {}
+        for block in extracted.blocks:
+            page = block.locator.get("page")
+            if isinstance(page, int) and (page not in pages or
+                block.locator.get("extraction_method") == "native"):
+                pages[page] = block.text.splitlines()
         for toc_page, toc_lines in pages.items():
-            if not toc_lines or _fold(toc_lines[0]) not in {"contents", "table of contents"}:
+            toc_index = next((i for i, line in enumerate(toc_lines[:4])
+                if _fold(line).rstrip(" ") in {"contents", "table of contents"}), None)
+            if toc_index is None:
                 continue
-            candidates = [line.strip() for line in toc_lines[1:80] if 2 <= len(line.strip()) <= 100]
+            candidates = [line.strip() for line in toc_lines[toc_index + 1:80]
+                if 2 <= len(line.strip()) <= 100]
             resolved = []
             for title in candidates:
                 destinations = [page for page, lines in pages.items() if page > toc_page
                     and _heading_line(lines[:10], title) is not None]
                 if len(destinations) == 1:
                     resolved.append(Heading(title, destinations[0], "matched_toc", "medium"))
+            # Historical tables often have a printed page number above CONTENTS,
+            # noisy page-number columns and Roman-numeral entries. Match each
+            # numbered entry to one visible body heading, including split lines.
+            entries = []
+            for line in candidates:
+                match = re.match(r"^([IVXLC]+)\.?\s+(.+)", line, re.I)
+                if match:
+                    title = re.sub(r"(?:\s+\d+|\s+\w{1,3}|\s+\.{2,}\s*\d+)$", "", match.group(2)).strip()
+                    entries.append(_fold(title))
+            body = [(page, found) for page, lines in pages.items() if page > toc_page
+                    and (found := _chapter_on_page(lines))]
+            body.sort(key=lambda item: item[0])
+            if len(entries) >= 3 and len(body) == len(entries):
+                similarities = [SequenceMatcher(None, expected, found[1], autojunk=False).ratio()
+                    for expected, (_, found) in zip(entries, body)]
+                if all(score >= 0.55 for score in similarities):
+                    resolved = [Heading("CHAPTER " + found[0] + ".", page,
+                        "matched_toc", "medium") for page, found in body]
             if len(resolved) >= 3 and [item.page for item in resolved] == sorted(set(item.page for item in resolved)):
-                by_page[toc_page] = [Heading(toc_lines[0].strip(), toc_page, "matched_toc", "medium")]
+                by_page[toc_page] = [Heading(toc_lines[toc_index].strip(), toc_page, "matched_toc", "medium")]
                 for item in resolved:
                     by_page.setdefault(item.page, []).append(item)
                 break
@@ -169,6 +227,9 @@ def structure_pdf(extracted: Extraction, outline: list[Heading],
         if len(inferred) >= 2 and not any(by_page.values()):
             for item in inferred:
                 by_page.setdefault(item.page, []).append(item)
+    for item in layout_headings or []:
+        if not by_page.get(item.page) and _CHAPTER_GUARD_RE.match(item.title):
+            by_page[item.page] = [item]
     warnings = list(extracted.warnings)
     blocks: list[ParsedBlock] = []
     page_blocks = [b for b in extracted.blocks if isinstance(b.locator.get("page"), int)]
@@ -187,6 +248,7 @@ def structure_pdf(extracted: Extraction, outline: list[Heading],
     main_seen = False
     back_seen = False
     printed_offset: int | None = None
+    seen_heading_pages: set[tuple[int, str]] = set()
     for original in extracted.blocks:
         page = original.locator.get("page")
         if not isinstance(page, int):
@@ -209,13 +271,19 @@ def structure_pdf(extracted: Extraction, outline: list[Heading],
                          "paragraph_evidence": "line_geometry" if breaks else "page_text"}))
         boundaries: dict[int, Heading] = {}
         for heading in by_page.get(page, []):
+            heading_key = (page, _fold(heading.title))
+            if heading_key in seen_heading_pages:
+                continue
             match = _heading_line(lines, heading.title)
             if match is None:
-                warnings.append(f"outline_heading_not_visible_page:{page}")
+                # The same physical page may contain multiple OCR/native blocks;
+                # a later block can still contain the verified heading.
+                continue
             elif match in boundaries:
                 warnings.append(f"outline_heading_ambiguous_page:{page}")
             else:
                 boundaries[match] = heading
+                seen_heading_pages.add(heading_key)
         # A single linked contents page is distinguishable from prose when
         # most outline titles occur as consecutive standalone lines.
         effective_headings = [heading for items in by_page.values() for heading in items]
@@ -272,12 +340,13 @@ def structure_pdf(extracted: Extraction, outline: list[Heading],
                 main_seen = True
                 page_role = "main"
             role = "contents" if _fold(heading.title) == "contents" else "main"
-            blocks.append(ParsedBlock(lines[index], "heading", dict(original.locator),
+            span = _chapter_heading_span(lines, index) if _fold(heading.title).startswith("chapter ") else 1
+            blocks.append(ParsedBlock("\n".join(lines[index:index + span]), "heading", dict(original.locator),
                 {"role": role, "evidence": heading.source,
                  "hierarchy_level": heading.level,
                  "structure_confidence": heading.confidence,
                  "translate_default": role == "main"}))
-            cursor = index + 1
+            cursor = index + span
         if cursor < end_limit:
             tail = lines[cursor:end_limit]
             # An explicit end marker followed by publisher language is strong
@@ -290,6 +359,10 @@ def structure_pdf(extracted: Extraction, outline: list[Heading],
                 back_seen = True
             for left, right, role in groups:
                 add_paragraphs(left, right, role)
+    for page, headings in by_page.items():
+        for heading in headings:
+            if (page, _fold(heading.title)) not in seen_heading_pages:
+                warnings.append(f"outline_heading_not_visible_page:{page}")
     # No heading evidence: preserve a single unclassified logical section.
     if not any(block.kind == "heading" and block.formatting.get("role") == "main" for block in blocks):
         warnings.append("semantic_chapters_unverified")

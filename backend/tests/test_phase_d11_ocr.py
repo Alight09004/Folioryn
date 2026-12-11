@@ -111,6 +111,17 @@ def test_conflicting_overlapping_text_layers_cannot_be_accepted_as_ready(monkeyp
     assert "overlapping_text_layers_page:5" in result.warnings
 
 
+def test_repeated_scan_xobjects_do_not_duplicate_prose(monkeypatch):
+    monkeypatch.setattr(ocr_pdf, "_render", lambda *_: Image.new("RGB", (600, 800)))
+    monkeypatch.setattr(ocr_pdf, "_ocr", lambda *_: ("CHAPTER III. The birds assembled on the bank.", 88.0))
+    page = Page([WORD], [IMAGE, IMAGE], "CHAPTER III. The birds assembled on the bank.")
+    result = ocr_pdf.extract_page(page, None, 47)
+    assert len(result.blocks) == 1
+    assert result.method == "native" and not result.needs_review
+    assert "duplicate_ocr_region_recovered_page:47" in result.warnings
+    assert "overlapping_text_recovered_page:47" in result.warnings
+
+
 def test_small_decorative_image_does_not_trigger_ocr(monkeypatch):
     small = {"x0": 320, "x1": 380, "top": 100, "bottom": 160}
     monkeypatch.setattr(ocr_pdf, "_render", lambda *_: pytest.fail("decorative image rendered"))
@@ -136,13 +147,22 @@ def test_unreliable_hidden_text_layer_uses_ocr_with_review(monkeypatch):
 
 
 def test_empty_or_low_confidence_scan_requires_review(monkeypatch):
-    monkeypatch.setattr(ocr_pdf, "_render", lambda *_: Image.new("RGB", (600, 800)))
+    scan = Image.new("RGB", (600, 800), "white")
+    ImageDraw.Draw(scan).rectangle((40, 40, 300, 90), fill="black")
+    monkeypatch.setattr(ocr_pdf, "_render", lambda *_: scan.copy())
     monkeypatch.setattr(ocr_pdf, "_ocr", lambda *_: ("", None))
     result = ocr_pdf.extract_page(Page(images=[IMAGE]), None, 1)
     assert result.method == "uncertain" and result.needs_review and not result.blocks
     monkeypatch.setattr(ocr_pdf, "_ocr", lambda *_: ("Possibly damaged text", 15.0))
     result = ocr_pdf.extract_page(Page(images=[IMAGE]), None, 1)
     assert result.needs_review and "low_ocr_confidence_page:1" in result.warnings
+
+
+def test_blank_scan_does_not_become_missing_narrative(monkeypatch):
+    monkeypatch.setattr(ocr_pdf, "_render", lambda *_: Image.new("RGB", (600, 800), "white"))
+    monkeypatch.setattr(ocr_pdf, "_ocr", lambda *_: ("", None))
+    result = ocr_pdf.extract_page(Page(images=[IMAGE]), None, 8)
+    assert result.method == "blank" and not result.needs_review
 
 
 def test_obvious_skew_and_two_column_scans_require_review():

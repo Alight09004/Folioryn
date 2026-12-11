@@ -7,6 +7,7 @@ endpoint, private local object store and isolated local Qdrant path.
 import os
 import secrets
 import sys
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -44,9 +45,11 @@ def guard():
             not os.getenv("QDRANT_URL") and
             os.getenv("PHASE_D1_PRIVATE_ENABLED") == "1"):
         raise SystemExit("Isolated Dev guard failed")
+    if os.getenv("AUTO_TRANSLATE_ON_INGESTION") != "0":
+        raise SystemExit("Disable auto-translation in the API and every ingestion worker before this smoke")
     with SessionLocal() as db:
-        if db.execute(text("select version_num from alembic_version")).scalar_one() != "0013_translation_source_version":
-            raise SystemExit("Dev migration 0013 is required")
+        if db.execute(text("select version_num from alembic_version")).scalar_one() != "0017_extraction_review_decisions":
+            raise SystemExit("Dev migration 0017 is required")
 
 
 def checked(response, expected):
@@ -72,11 +75,15 @@ def main():
         book_id, ingestion_id = upload["book_id"], upload["id"]
         print("test_tag=", tag, "owner_id=", owner["id"], "book_id=", book_id,
               "ingestion_id=", ingestion_id)
-        for _ in range(6):
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
             state = checked(client.get(f"/ingestion/jobs/{ingestion_id}"), 200)
             if state["status"] in {"ready", "failed", "needs_review"}:
                 break
-            ingest_once(SessionLocal, "structure-smoke-" + tag, ingestion_id)
+            if state["status"] == "queued":
+                ingest_once(SessionLocal, "structure-smoke-" + tag, ingestion_id)
+            else:
+                time.sleep(1)
         if state["status"] != "ready":
             raise RuntimeError("Synthetic original ingestion did not reach ready")
         book = checked(client.get(f"/storage/books/{book_id}"), 200)

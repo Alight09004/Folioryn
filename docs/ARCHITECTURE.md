@@ -43,3 +43,7 @@ Normal search and RAG filter Qdrant to each book's active canonical version. His
 Migration 0013 adds `translation_jobs.source_version` and backfills only unambiguous historic jobs. The text digest is still checked, but a structure-only source switch is now fenced by version as well. No source candidate is automatically activated when indexing finishes.
 
 The structure algorithm identifier is `d1-structure-v2` for new PDF canonical sources; this version records outline depth in chapter provenance. Previously ingested v1 content retains its original version and IDs. A hierarchy level is evidence from a validated PDF bookmark, not proof of author intent.
+
+## Document Intelligence V2 development update (2026-12-12)
+
+New PDF extraction uses `d1-structure-v3` and stores candidate text/quality signals in immutable page artifacts. Review-flagged pages can invoke a separate, optional Docling runtime; Surya remains a disabled local-server adapter. `source_reprocessing.py` can create a new page run, reusing SHA-verified reliable native artifacts and re-extracting suspect pages, then prepare a versioned canonical candidate. Additive migration 0017 stores owner-scoped, artifact-bound human corrections. The API exposes grouped warning and page-review evidence; both continuation endpoints reject known integrity blockers. See [Document Intelligence V2](DOCUMENT_INTELLIGENCE_V2.md) for contracts, measurements and limits. Earlier algorithm descriptions above remain historical.

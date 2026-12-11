@@ -137,6 +137,31 @@ def test_private_maurice_exact_reference_if_available():
     assert all(canonical.text[c["start"]:c["end"]].strip() for c in canonical.chunks)
 
 
+def test_private_alice_recovers_twelve_chapters_without_promoting_source():
+    root = Path(__file__).resolve().parents[1] / "data" / "local_objects_folioryn_dev"
+    matches = list(root.glob("users/*/books/a99e1376-584e-4c8b-8a7b-2c549145fc37/original.pdf"))
+    if not matches:
+        pytest.skip("Private Alice original is unavailable")
+    original = matches[0]
+    assert hashlib.sha256(original.read_bytes()).hexdigest() == "21ccde5fdb5005144124d7c5fd2a5200615b038fba0364ff70831e5794722b60"
+    artifacts = sorted(original.parent.glob("extraction/*/page-*.json"))
+    if len(artifacts) != 216:
+        pytest.skip("Private Alice checkpoints are unavailable")
+    blocks = [ParsedBlock(**entry) for path in artifacts
+              for entry in json.loads(path.read_text(encoding="utf-8"))["blocks"]]
+    extracted = structure_pdf(Extraction(blocks, 216, 216,
+        pipeline_fingerprint="alice-structure-regression"), [], pdf_paragraph_breaks(original))
+    canonical = build("a99e1376-584e-4c8b-8a7b-2c549145fc37",
+        "21ccde5fdb5005144124d7c5fd2a5200615b038fba0364ff70831e5794722b60",
+        extracted, pipeline_version=STRUCTURE_VERSION)
+    main = [chapter for chapter in canonical.chapters if chapter["role"] == "main"]
+    assert len(main) == 12
+    assert [chapter["locator"]["page"] for chapter in main] == [
+        19, 33, 47, 59, 76, 92, 111, 128, 146, 163, 178, 192]
+    assert all(chapter["structure_confidence"] == "medium" for chapter in main)
+    assert len({chapter["title"] for chapter in main}) == 12
+
+
 def test_structure_pdf_strips_running_headers_and_footers_while_keeping_chapters():
     raw = Extraction(
         blocks=[
