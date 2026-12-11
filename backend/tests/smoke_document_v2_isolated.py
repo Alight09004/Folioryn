@@ -32,7 +32,7 @@ sys.path.insert(0, str(ROOT))
 
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.core.database import Base, SessionLocal, engine
 from app.main import app
@@ -117,6 +117,40 @@ def main() -> None:
         source_reprocessing.STRUCTURE_VERSION = "d1-structure-v3-isolated-smoke"
         reprocess = checked(client.post(f"/ingestion/books/{book_id}/reprocess", headers=headers), 202)
         reprocess_id = reprocess["id"]
+        original_renew = source_reprocessing.renew
+        interrupted = [False]
+        def interrupt_after_two_pages(factory, job_id, token):
+            with factory() as db:
+                partial = db.scalar(select(ExtractionRun).where(
+                    ExtractionRun.book_id == book_id,
+                    ExtractionRun.engine_version == "source-recovery-v2",
+                    ExtractionRun.status == "processing"))
+                count = db.scalar(select(func.count(ExtractionPage.id)).where(
+                    ExtractionPage.run_id == partial.id)) if partial else 0
+            if count == 2 and not interrupted[0]:
+                interrupted[0] = True
+                raise RuntimeError("synthetic interruption after two recovery checkpoints")
+            return original_renew(factory, job_id, token)
+        source_reprocessing.renew = interrupt_after_two_pages
+        try:
+            work = claim(SessionLocal)
+            assert work and work[0] == reprocess_id
+            process_claim(SessionLocal, *work)
+        finally:
+            source_reprocessing.renew = original_renew
+        assert interrupted[0]
+        state = checked(client.get(f"/ingestion/books/{book_id}/reprocess/{reprocess_id}"), 200)
+        assert state["status"] == "queued"
+        process_claim(SessionLocal, *work)  # Stale token cannot resume the queued job.
+        assert checked(client.get(f"/ingestion/books/{book_id}/reprocess/{reprocess_id}"), 200)["status"] == "queued"
+        with SessionLocal() as db:
+            partial = db.scalar(select(ExtractionRun).where(
+                ExtractionRun.book_id == book_id,
+                ExtractionRun.engine_version == "source-recovery-v2"))
+            assert partial and partial.status == "processing"
+            assert db.scalar(select(func.count(ExtractionPage.id)).where(
+                ExtractionPage.run_id == partial.id)) == 2
+            assert db.get(Book, book_id).canonical_version == old_version
         for _ in range(4):
             work = claim(SessionLocal)
             if work:
@@ -152,7 +186,8 @@ def main() -> None:
                 release_qdrant_client()
         print({"result": "PASS", "pages": 3, "candidate_chapters": version.chapter_count,
                "candidate_chunks": version.chunk_count, "active_source_unchanged": True,
-               "paid_translation_jobs": 0, "isolated_root": str(RUN_ROOT)})
+               "resume_after_two_checkpoints": True, "paid_translation_jobs": 0,
+               "isolated_root": str(RUN_ROOT)})
 
 
 if __name__ == "__main__":
