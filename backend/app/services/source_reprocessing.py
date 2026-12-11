@@ -324,6 +324,7 @@ def _prepare(factory: sessionmaker, job_id: str, token: str) -> str:
         blocks = []
         artifact_hashes = []
         warnings = list(outline_warnings)
+        reviewed_pages = []
         unresolved = {page.page_number for page in pages if page.needs_review or page.method == "uncertain"}
         for number, artifact_key, artifact_hash in page_refs:
             renew(factory, job_id, token)
@@ -337,9 +338,21 @@ def _prepare(factory: sessionmaker, job_id: str, token: str) -> str:
                 if hashlib.sha256(corrected).hexdigest() != decision.corrected_sha256:
                     raise ExtractionError("source_mismatch", "Page correction artifact changed")
                 correction = json.loads(corrected)
-                blocks.append(ParsedBlock(correction["text"], "paragraph",
-                    {"format": "pdf", "page": number, "extraction_method": "human_transcription"}))
-                warnings.append(f"human_transcription_reviewed_page:{number}")
+                if correction.get("original_artifact_sha256") != artifact_hash:
+                    raise ExtractionError("source_mismatch", "Page correction references different evidence")
+                action = correction.get("action", "transcribe")
+                if action == "confirm_nontext" and correction.get("role") in {
+                        "illustration", "blank", "back_matter"} and not correction.get("text"):
+                    warnings.append(f"nontext_page_reviewed_page:{number}")
+                elif action == "transcribe" and correction.get("text", "").strip():
+                    blocks.append(ParsedBlock(correction["text"], "paragraph",
+                        {"format": "pdf", "page": number, "extraction_method": "human_transcription"}))
+                    warnings.append(f"human_transcription_reviewed_page:{number}")
+                else:
+                    raise ExtractionError("source_mismatch", "Page review decision is invalid")
+                reviewed_pages.append({"page": number, "action": action,
+                    "role": correction.get("role"), "decision_id": decision.id,
+                    "artifact_sha256": artifact_hash})
                 artifact_hashes.append(decision.corrected_sha256)
             else:
                 if number in unresolved:
@@ -363,6 +376,7 @@ def _prepare(factory: sessionmaker, job_id: str, token: str) -> str:
             "blocks": canonical.blocks, "chapters": canonical.chapters,
             "units": canonical.units, "chunks": canonical.chunks,
             "warnings": extracted.warnings,
+            "reviewed_pages": reviewed_pages,
             "warning_records": [{**classify_warning(warning),
                 "source_version": canonical.version} for warning in extracted.warnings],
             "source_language": language.code}

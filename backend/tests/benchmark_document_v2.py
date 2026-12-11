@@ -9,6 +9,7 @@ import collections
 import ctypes
 import hashlib
 import json
+import re
 import sys
 import threading
 import time
@@ -26,6 +27,34 @@ from app.services.parsers.base import Extraction, ParsedBlock
 
 ALICE_HASH = "21ccde5fdb5005144124d7c5fd2a5200615b038fba0364ff70831e5794722b60"
 ALICE_CHAPTER_PAGES = [19, 33, 47, 59, 76, 92, 111, 128, 146, 163, 178, 192]
+
+
+def edit_distance(left: list[str] | str, right: list[str] | str) -> int:
+    previous = list(range(len(right) + 1))
+    for index, item in enumerate(left, 1):
+        current = [index]
+        for other_index, other in enumerate(right, 1):
+            current.append(min(current[-1] + 1, previous[other_index] + 1,
+                               previous[other_index - 1] + (item != other)))
+        previous = current
+    return previous[-1]
+
+
+def snippet_error(reference: str, candidate: str) -> dict:
+    tokens = lambda value: re.findall(r"[\w]+(?:[-'][\w]+)*", value.casefold())
+    expected, actual = tokens(reference), tokens(candidate)
+    if not actual:
+        return {"cer": 1.0, "wer": 1.0}
+    best = (float("inf"), [])
+    for width in range(max(1, len(expected) - 4), len(expected) + 5):
+        for start in range(max(1, len(actual) - width + 1)):
+            window = actual[start:start + width]
+            distance = edit_distance(expected, window)
+            if distance < best[0]:
+                best = (distance, window)
+    expected_chars, actual_chars = "".join(expected), "".join(best[1])
+    return {"cer": round(edit_distance(expected_chars, actual_chars) / max(1, len(expected_chars)), 4),
+            "wer": round(best[0] / max(1, len(expected)), 4)}
 
 
 def main() -> None:
@@ -77,6 +106,13 @@ def main() -> None:
     warnings = []
     review_pages = []
     page_seconds = {}
+    truth = None
+    quality_samples = []
+    if args.alice:
+        truth = json.loads((Path(__file__).parent / "fixtures" /
+            "document_v2_alice_ground_truth.json").read_text(encoding="utf-8"))
+        if truth["source_sha256"] != digest:
+            raise SystemExit("Ground-truth source hash does not match")
     try:
         for number, page in enumerate(native.pages, 1):
             began = time.perf_counter()
@@ -90,6 +126,15 @@ def main() -> None:
             warnings.extend(result.warnings)
             if result.needs_review:
                 review_pages.append(number)
+            if truth:
+                for sample in truth["snippets"]:
+                    if sample["page"] == number:
+                        quality_samples.append({"page": number,
+                            "selected": snippet_error(sample["text"],
+                                " ".join(block.text for block in result.blocks)),
+                            "candidates": [{"engine": candidate["engine"],
+                                **snippet_error(sample["text"], candidate["text"])}
+                                for candidate in result.candidates]})
         extraction_seconds = time.perf_counter() - start
         outline, outline_warnings = pdf_outline(args.pdf)
         structured = structure_pdf(Extraction(blocks, len(native.pages), len(native.pages),
@@ -119,6 +164,8 @@ def main() -> None:
               "slowest_pages": sorted(page_seconds.items(), key=lambda item: item[1], reverse=True)[:10]}
     if args.alice:
         result["chapter_boundaries_match"] = result["chapter_pages"] == ALICE_CHAPTER_PAGES
+        result["manual_snippets"] = quality_samples
+        result["nontext_pages_reviewed"] = truth["nontext_pages"]
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 

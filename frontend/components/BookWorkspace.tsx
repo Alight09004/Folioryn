@@ -38,7 +38,7 @@ type ReviewSummary = {
   warning_groups: { code: string; severity: string; count: number; pages: number[] }[];
   pages: { page: number; method: string; confidence: number | null; needs_review: boolean; correction_recorded: boolean }[];
 };
-type ReviewPage = { page: number; warnings: string[]; blocks: { text: string }[] };
+type ReviewPage = { page: number; warnings: string[]; blocks: { text: string }[]; nontext_eligible: boolean };
 
 export default function BookWorkspace({ bookId }: { bookId: string }) {
   const router = useRouter();
@@ -553,6 +553,13 @@ export default function BookWorkspace({ bookId }: { bookId: string }) {
                         `/ingestion/jobs/${ingestion.id}/pages/${selectedReviewPage}/corrections`,
                         json({ text: correctionText, reason: "Đã đối chiếu với bản scan và sửa văn bản trang này." }),
                       ))}>Lưu bản sửa cho trang này</button>
+                    {reviewPage.nontext_eligible && <button type="button" className="button quiet" disabled={busy}
+                      onClick={() => void act(() => api(
+                        `/ingestion/jobs/${ingestion.id}/pages/${selectedReviewPage}/corrections`,
+                        json({ action: "confirm_nontext", text: "",
+                          role: selectedReviewPage === ingestion.expected_sections ? "back_matter" : "illustration",
+                          reason: "Đã xem bản scan và xác nhận trang không có văn bản truyện." }),
+                      ))}>Xác nhận trang không có văn bản truyện</button>}
                   </div>
                 </div>}
               </div>

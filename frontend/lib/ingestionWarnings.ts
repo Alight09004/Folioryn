@@ -9,6 +9,7 @@ export function ingestionWarningLabel(code: string): string {
     paragraph_geometry_unverified: "Ranh giới đoạn văn cần kiểm tra thêm",
     duplicate_ocr_region_recovered: "Vùng chữ nhận dạng trùng đã được gộp",
     overlapping_text_recovered: "Hai lớp chữ trùng đã được đối chiếu",
+    overlapping_text_candidate_selected: "Một lớp chữ được chọn tạm thời; cần đối chiếu trang scan",
     layout_agreement_recovered: "Bố cục và chữ đã được đối chiếu",
     page_extraction_unresolved: "Nội dung trang chưa được xác minh",
     semantic_chapters_unverified: "Ranh giới chương chưa được xác minh",

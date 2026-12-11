@@ -4,6 +4,7 @@ import os
 import tempfile
 import uuid
 from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, UploadFile, Response
 from pydantic import BaseModel, Field
@@ -56,7 +57,9 @@ class ReviewDecision(BaseModel):
 
 
 class PageCorrection(BaseModel):
-    text: str = Field(min_length=1, max_length=20000)
+    action: Literal["transcribe", "confirm_nontext"] = "transcribe"
+    text: str = Field(default="", max_length=20000)
+    role: Literal["illustration", "blank", "back_matter"] | None = None
     reason: str = Field(min_length=10, max_length=500)
 
 
@@ -360,7 +363,22 @@ def review_page(job_id: str, page_number: int, db: Session = Depends(get_db)):
             "page_role": artifact.get("page_role", "unknown"),
             "warnings": artifact.get("warnings", []), "blocks": artifact.get("blocks", []),
             "candidates": artifact.get("candidates", []), "layout": artifact.get("layout"),
+            "nontext_eligible": _nontext_eligible(page, artifact, run.expected_pages),
             "needs_review": bool(page.needs_review)}
+
+
+def _nontext_eligible(page: ExtractionPage, artifact: dict, total_pages: int) -> bool:
+    """Allow a human nontext decision only with no substantial readable candidate."""
+    if page.method == "ocr" and page.page_number == total_pages:
+        text = " ".join(block.get("text", "") for block in artifact.get("blocks", []))
+        return len(text.strip()) <= 5 and (page.confidence or 0) < 40
+    if page.method != "uncertain":
+        return False
+    candidates = artifact.get("candidates") or artifact.get("blocks", [])
+    from app.services.document_quality import assess_text
+    return all(len(item.get("text", "")) < 80 and
+               assess_text(item.get("text", "")).score < 0.65
+               for item in candidates)
 
 
 @router.post("/jobs/{job_id}/pages/{page_number}/corrections", status_code=201)
@@ -379,11 +397,20 @@ def correct_review_page(job_id: str, page_number: int, body: PageCorrection,
     if db.scalar(select(SourceReprocessJob.id).where(SourceReprocessJob.book_id == book.id,
             SourceReprocessJob.status.in_(("queued", "running"))).limit(1)):
         raise HTTPException(409, "Wait for the current source candidate to finish")
+    source_artifact = download_limited(page.artifact_key, 2 * 1024 * 1024)
+    if hashlib.sha256(source_artifact).hexdigest() != page.artifact_sha256:
+        raise HTTPException(409, "Page checkpoint identity changed")
     content = body.text.strip()
-    if not content or len(content.encode("utf-8")) > 2 * 1024 * 1024:
+    if body.action == "confirm_nontext":
+        role_matches_page = (body.role == "back_matter" if page_number == run.expected_pages
+                             else body.role in {"illustration", "blank"})
+        if not role_matches_page or content or not _nontext_eligible(page, json.loads(source_artifact), run.expected_pages):
+            raise HTTPException(409, "This page cannot be confirmed as nontext")
+    elif not content or len(content.encode("utf-8")) > 2 * 1024 * 1024:
         raise HTTPException(422, "Correction text is empty or too large")
     import io
-    raw = json.dumps({"text": content, "page": page_number,
+    raw = json.dumps({"action": body.action, "role": body.role,
+                      "text": content, "page": page_number,
                       "original_artifact_sha256": page.artifact_sha256}, ensure_ascii=False).encode("utf-8")
     digest = hashlib.sha256(raw).hexdigest()
     decision_id = str(uuid.uuid4())

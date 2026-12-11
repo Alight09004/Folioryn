@@ -10,9 +10,9 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.core.database import Base
-from app.models import (Book, ExtractionReviewDecision, ExtractionRun,
+from app.models import (Book, ExtractionPage, ExtractionReviewDecision, ExtractionRun,
                         SourceReprocessJob, SourceVersion, User)
-from app.routers.ingestion import ReviewDecision, accept_source_review
+from app.routers.ingestion import ReviewDecision, _nontext_eligible, accept_source_review
 from app.services.source_reprocessing import _review_decisions
 
 
@@ -87,3 +87,19 @@ def test_review_decision_follows_exact_artifact_across_recovery_runs():
         assert (1, "d" * 64) in decisions
         assert (1, "f" * 64) not in decisions
     engine.dispose()
+
+
+def test_nontext_decision_rejects_readable_narrative_and_first_cover():
+    page = ExtractionPage(page_number=73, method="uncertain", confidence=44,
+                          needs_review=1, artifact_key="private", artifact_sha256="a" * 64,
+                          run_id=str(uuid.uuid4()))
+    assert not _nontext_eligible(page, {"candidates": [{"text":
+        "a great thistle, to keep herself from being run over, and the puppy made another rush at the other side"}]}, 216)
+    page.page_number = 10
+    assert _nontext_eligible(page, {"blocks": [], "candidates": []}, 216)
+    page.page_number = 214
+    assert _nontext_eligible(page, {"blocks": [{"text": "m\n\"^�XA\n'�-:' .. . ...\ninP"}]}, 216)
+    page.method, page.page_number, page.confidence = "ocr", 1, 18
+    assert not _nontext_eligible(page, {"blocks": [{"text": "a Sy"}]}, 216)
+    page.page_number = 216
+    assert _nontext_eligible(page, {"blocks": [{"text": "�ve"}]}, 216)

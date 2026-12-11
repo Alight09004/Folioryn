@@ -15,7 +15,7 @@ import pypdfium2 as pdfium
 from app.services.parsers.base import ExtractionError, ParsedBlock
 from app.services.parsers.pdf import _image_coverage
 from app.services.source_language import script_profile
-from app.services.document_quality import assess_text, repeated_candidate
+from app.services.document_quality import assess_text, english_function_word_ratio, repeated_candidate
 
 
 @lru_cache(maxsize=4)
@@ -354,6 +354,25 @@ def extract_page(native_page, rendered_document, page_number: int, language: str
         if any(overlaps or box[1] < native_bottom and box[3] > native_top
                for box, overlaps, text, _ in items if text):
             warnings.append(f"overlapping_text_layers_page:{page_number}")
+            native_quality = assess_text(native)
+            ocr_quality = assess_text(recognized, confidence)
+            native_lexical = english_function_word_ratio(native)
+            ocr_lexical = english_function_word_ratio(recognized)
+            ocr_lexical_support = (language.startswith("eng") and
+                ocr_lexical >= 0.28 and ocr_lexical >= native_lexical + 0.20)
+            native_lexical_support = (language.startswith("eng") and
+                native_lexical >= 0.28 and native_lexical >= ocr_lexical + 0.20)
+            if (len(recognized) >= 80 and confidence is not None and confidence >= 40
+                    and (ocr_quality.score >= native_quality.score + 0.035 or ocr_lexical_support)):
+                warnings.append(f"overlapping_text_candidate_selected_page:{page_number}")
+                return PageResult([ParsedBlock(recognized, "paragraph", {"format": "pdf",
+                    "page": page_number, "extraction_method": "ocr"})],
+                    "uncertain", confidence, warnings, True, candidates)
+            if len(native) >= 80 and (native_quality.score >= ocr_quality.score + 0.035 or native_lexical_support):
+                warnings.append(f"overlapping_text_candidate_selected_page:{page_number}")
+                return PageResult([ParsedBlock(native, "paragraph", {"format": "pdf",
+                    "page": page_number, "extraction_method": "native"})],
+                    "uncertain", confidence, warnings, True, candidates)
             return PageResult(blocks, "uncertain", confidence, warnings, True, candidates)
         return PageResult(blocks, "hybrid", confidence, warnings, True, candidates)
     blocks = [ParsedBlock(recognized, "paragraph", {"format": "pdf", "page": page_number,

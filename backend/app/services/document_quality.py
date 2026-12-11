@@ -49,6 +49,15 @@ def repeated_candidate(left: str, right: str) -> bool:
     return text_agreement(left, right) >= 0.72
 
 
+_ENGLISH_FUNCTION_WORDS = frozenset("a an and are as at be been but by for from had has have he her him his i in is it its of on or she that the their them there they this to was were with you your".split())
+
+
+def english_function_word_ratio(text: str) -> float:
+    """Weak lexical signal for English candidates; never a correctness verdict."""
+    tokens = re.findall(r"[a-z]+", text.casefold())
+    return sum(token in _ENGLISH_FUNCTION_WORDS for token in tokens) / max(1, len(tokens))
+
+
 def classify_page_role(method: str, blocks: list) -> str:
     """Conservative preflight role; document structure refines front/back matter."""
     if method in {"blank", "illustration"}:
