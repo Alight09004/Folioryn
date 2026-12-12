@@ -63,3 +63,5 @@ backend/data/
 *.db
 *.sqlite3
 /report.txt
+*.tsbuildinfo
+/frontend/next-env.d.ts
